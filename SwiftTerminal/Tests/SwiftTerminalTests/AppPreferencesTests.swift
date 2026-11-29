@@ -47,6 +47,21 @@ final class AppPreferencesTests: XCTestCase {
         XCTAssertEqual(tooLarge.aiReadinessTimeoutSeconds, AIReadinessTimeout.range.upperBound)
     }
 
+    func testDailyExperiencePreferencesDefaultAndRoundTrip() throws {
+        let legacy = try JSONDecoder().decode(AppPreferences.self, from: Data(#"{"appearance":"dark"}"#.utf8))
+        XCTAssertTrue(legacy.completionNotificationsEnabled)
+        XCTAssertFalse(legacy.resumableSessions)
+
+        var preferences = AppPreferences()
+        preferences.completionNotificationsEnabled = false
+        preferences.resumableSessions = true
+
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: JSONEncoder().encode(preferences))
+
+        XCTAssertFalse(decoded.completionNotificationsEnabled)
+        XCTAssertTrue(decoded.resumableSessions)
+    }
+
     func testHistoryRetentionExpiresOldEntriesAndKeepsNewestFirst() {
         let now = Date(timeIntervalSince1970: 2_000_000_000)
         let dates = [

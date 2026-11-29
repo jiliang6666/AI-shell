@@ -447,7 +447,7 @@ func isolatedSSHDriverCompletionForBashAndZsh() async throws {
             remoteShell: remoteShell)
         let pane = TerminalPaneView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
         pane.installProcessDelegate(onExit: nil)
-        let plan = SSHRemoteLaunch.plan(for: host, generation: pane.connectionGeneration, extraOptions: [
+        let plan = try SSHRemoteLaunch.plan(for: host, generation: pane.connectionGeneration, extraOptions: [
             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"
         ])
         #expect(plan.proofSource.supportsCompletionProof)
@@ -610,7 +610,7 @@ func isolatedSSHDriverCompletionForBashAndZsh() async throws {
 @MainActor
 func sshZshPromptMarksEditableInput() throws {
     let host = SSHHost(name: "Click Fixture", address: "ssh.example.com", username: "deploy", remoteShell: "zsh")
-    let plan = SSHRemoteLaunch.plan(for: host, generation: UUID())
+    let plan = try SSHRemoteLaunch.plan(for: host, generation: UUID())
     let remoteCommand = try #require(plan.arguments.last)
     let payload = try #require(remoteCommand
         .components(separatedBy: "printf %s ")

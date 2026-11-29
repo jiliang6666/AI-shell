@@ -180,6 +180,162 @@ func settledToolResultRestoresTranscript() async throws {
     #expect(try await store.recoverInterruptedSessions().unknownCallKeys.isEmpty)
 }
 
+@Test("MCP result events preserve late receipt identity and metadata")
+func mcpToolResultEventPersistsReceipt() async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("AIMCPLateResultTests-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = AISessionStore(directory: directory)
+    let session = try await store.create(target: .local(workingDirectory: nil), modelProfileID: nil)
+    let turnID = UUID()
+    let requestID = UUID()
+    let callID = "mcp-call-\(UUID().uuidString)"
+    let messageID = UUID()
+    let receiptID = "MCP-0123456789"
+    let metadata = AICommandResultMetadata(
+        status: .completed,
+        command: "Files / read_file",
+        purpose: "MCP 调用（本轮已停止，结果仍已记录）· 读取文件",
+        toolName: "mcp_files_read",
+        receiptID: receiptID
+    )
+    let content = "退出码：0\n采集范围：应用返回结果。\n\n文件内容"
+    let intent = AINewSessionEvent(
+        sessionID: session.id,
+        type: .toolIntent,
+        turnID: turnID,
+        requestID: requestID,
+        payload: try JSONEncoder().encode(AIToolIntentEventPayload(
+            callID: callID,
+            commandDigest: "digest",
+            target: session.target,
+            permissionVersion: 1
+        ))
+    )
+    let result = AINewSessionEvent(
+        sessionID: session.id,
+        type: .toolResult,
+        turnID: turnID,
+        requestID: requestID,
+        payload: try JSONEncoder().encode(AIToolResultEventPayload(
+            callID: callID,
+            messageID: messageID,
+            name: "mcp_files_read",
+            content: content,
+            completion: .completed,
+            exitCode: 0,
+            backend: .mcp,
+            capturedOutput: "文件内容",
+            capturedBytes: 12,
+            captureScope: .applicationResult,
+            commandResult: metadata
+        ))
+    )
+    _ = try await store.append([intent, result], expectedRevision: session.revision)
+
+    let events = try await store.readEvents(sessionID: session.id)
+    let resultEvent = try #require(events.first { $0.type == .toolResult })
+    #expect(resultEvent.turnID == turnID)
+    #expect(resultEvent.requestID == requestID)
+    let payload = try JSONDecoder().decode(AIToolResultEventPayload.self, from: resultEvent.payload)
+    #expect(payload.callID == callID)
+    #expect(payload.messageID == messageID)
+    #expect(payload.backend == .mcp)
+    #expect(payload.commandResult?.receiptID == receiptID)
+
+    let loaded = try await store.load(sessionID: session.id)
+    #expect(loaded.messages.first?.toolCallID == callID)
+    #expect(loaded.messages.first?.commandResult?.receiptID == receiptID)
+}
+
+@Test("A late MCP result replaces its stop placeholder in restored transcript", arguments: [
+    AICompletionState.completed,
+    AICompletionState.denied,
+    AICompletionState.timedOut
+])
+func lateMCPResultReplacesStopPlaceholder(finalCompletion: AICompletionState) async throws {
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("AIMCPStopMerge-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let store = AISessionStore(directory: directory)
+    let session = try await store.create(target: .local(workingDirectory: nil), modelProfileID: nil)
+    let turnID = UUID()
+    let requestID = UUID()
+    let callID = "mcp-call-\(UUID().uuidString)"
+    let placeholderID = UUID()
+    let receiptID = "MCP-late-receipt"
+    let finalContent = "最终回执：\(finalCompletion.rawValue)"
+    let finalStatus: AICommandStatus = switch finalCompletion {
+    case .completed: .completed
+    case .timedOut: .timedOut
+    default: .failed
+    }
+    let placeholder = AINewSessionEvent(
+        sessionID: session.id,
+        type: .toolResult,
+        turnID: turnID,
+        requestID: requestID,
+        payload: try JSONEncoder().encode(AIToolResultEventPayload(
+            callID: callID,
+            messageID: placeholderID,
+            name: "mcp_files_read",
+            content: "用户已停止当前任务。此前命令是否实际完成，请在目标上检查。",
+            completion: .cancelled,
+            exitCode: 1,
+            backend: .mcp
+        ))
+    )
+    let lateReceipt = AINewSessionEvent(
+        sessionID: session.id,
+        type: .toolResult,
+        turnID: turnID,
+        requestID: requestID,
+        payload: try JSONEncoder().encode(AIToolResultEventPayload(
+            callID: callID,
+            messageID: UUID(),
+            name: "mcp_files_read",
+            content: finalContent,
+            completion: finalCompletion,
+            exitCode: finalCompletion == .completed ? 0 : 1,
+            backend: .mcp,
+            commandResult: AICommandResultMetadata(status: finalStatus, command: "Files / read", purpose: "已停止后收到回执", receiptID: receiptID)
+        ))
+    )
+    _ = try await store.append([placeholder, lateReceipt], expectedRevision: session.revision)
+
+    let loaded = try await store.load(sessionID: session.id)
+    #expect(loaded.messages.count == 1)
+    #expect(loaded.messages[0].toolCallID == callID)
+    #expect(loaded.messages[0].content == finalContent)
+    #expect(loaded.messages[0].commandResult?.receiptID == receiptID)
+}
+
+@Test("An MCP result upserts the same in-memory transcript key")
+func inMemoryMCPResultUpsertsStopPlaceholder() {
+    let turnID = UUID()
+    let requestID = UUID()
+    let placeholder = ChatMessage(
+        role: "tool",
+        content: "用户已停止当前任务。",
+        toolCallID: "call-1",
+        turnID: turnID,
+        requestID: requestID
+    )
+    var messages = [placeholder]
+    let lateReceipt = ChatMessage(
+        role: "tool",
+        content: "工具最终失败。",
+        toolCallID: "call-1",
+        turnID: turnID,
+        requestID: requestID
+    )
+
+    MCPToolTranscriptPolicy.upsert(lateReceipt, in: &messages)
+
+    #expect(messages.count == 1)
+    #expect(messages[0].content == "工具最终失败。")
+}
+
 @Test("Legacy tool result events decode without capture counters")
 func legacyToolResultEventDecodesWithoutCaptureCounters() throws {
     let messageID = UUID()

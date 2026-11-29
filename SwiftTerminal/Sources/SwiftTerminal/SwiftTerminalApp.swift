@@ -11,6 +11,7 @@ struct SwiftTerminalApp: App {
                 .task { _ = UpdateController.shared }
                 .task { await LocalNetworkAccess.requestAtLaunch() }
                 .task { await AISessionCoordinator.shared.bootstrap() }
+                .task { await MCPManager.shared.bootstrap() }
                 .task { SSHHostStore.cleanupStaleRuntimePasswordFiles() }
         }
         .defaultSize(width: 1280, height: 820)
@@ -63,6 +64,11 @@ struct SwiftTerminalApp: App {
                     NotificationCenter.default.post(name: .toggleAssistant, object: nil)
                 }
                 .keyboardShortcut("a", modifiers: [.command, .option])
+                Divider()
+                Button("命令面板…") {
+                    NotificationCenter.default.post(name: .showCommandPalette, object: nil)
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
             }
         }
 
@@ -100,6 +106,8 @@ extension Notification.Name {
     static let workspaceDataChanged = Notification.Name("SwiftTerminal.workspaceDataChanged")
     static let preferencesChanged = Notification.Name("SwiftTerminal.preferencesChanged")
     static let conversationArchiveChanged = Notification.Name("SwiftTerminal.conversationArchiveChanged")
+    static let showCommandPalette = Notification.Name("SwiftTerminal.showCommandPalette")
+    static let fileTransferFinished = Notification.Name("SwiftTerminal.fileTransferFinished")
 }
 
 private struct TerminalActionsAvailableKey: FocusedValueKey { typealias Value = Bool }

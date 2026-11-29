@@ -1441,7 +1441,16 @@ actor AISessionStore {
                     message.commandResult = payload.commandResult
                     message.turnID = event.turnID
                     message.requestID = event.requestID
-                    upsertMessage(message, in: &messages, indexes: &messageIndexes)
+                    if let index = messages.firstIndex(where: {
+                        $0.role == "tool" &&
+                            $0.turnID == event.turnID &&
+                            $0.requestID == event.requestID &&
+                            $0.toolCallID == payload.callID
+                    }) {
+                        messages[index] = message
+                    } else {
+                        upsertMessage(message, in: &messages, indexes: &messageIndexes)
+                    }
                 }
             case .turnStarted:
                 if let turnID = event.turnID { turnStates[turnID] = "open" }

@@ -51,6 +51,12 @@ struct AssistantPanel: View {
                         onReject: { model.rejectPendingCommand() })
                         .padding(.horizontal, 12)
                         .padding(.top, 8)
+                } else if let pending = model.pendingMCPCall {
+                    AIMCPConfirmationCard(pending: pending, fontSize: assistantFontSize,
+                        onApprove: { Task { await model.approvePendingMCPCall() } },
+                        onReject: { model.rejectPendingMCPCall() })
+                        .padding(.horizontal, 12)
+                        .padding(.top, 8)
                 }
                 quoteBanner
                 composer

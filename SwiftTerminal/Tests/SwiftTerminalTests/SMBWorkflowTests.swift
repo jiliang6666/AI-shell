@@ -85,10 +85,57 @@ func smbDirectoryConflict() throws {
     let item = root.appendingPathComponent("keep.txt")
     try Data("keep".utf8).write(to: item)
     #expect(throws: SMBMountFailure.self) { try SMBPathPolicy.prepareDirectory(item.path) }
-    #expect(throws: SMBMountFailure.self) { try SMBPathPolicy.prepareDirectory(root.path) }
+    do {
+        _ = try SMBPathPolicy.prepareDirectory(root.path)
+        Issue.record("A nonempty mount directory was accepted")
+    } catch let error as SMBMountFailure {
+        #expect(error.message.contains("1 项"))
+        #expect(error.message.contains("keep.txt"))
+        #expect(error.message.contains("系统挂载"))
+        #expect(error.message.contains("不会被覆盖"))
+    }
     #expect(try String(contentsOf: item, encoding: .utf8) == "keep")
     let empty = root.appendingPathComponent("empty")
     #expect(try SMBPathPolicy.prepareDirectory(empty.path) == empty.path)
+}
+
+@Test("Custom mount errors identify nested folders and hidden leftovers")
+func smbDirectoryConflictDetails() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root.appendingPathComponent("nested"), withIntermediateDirectories: true)
+    try Data("metadata".utf8).write(to: root.appendingPathComponent(".DS_Store"))
+
+    do {
+        _ = try SMBPathPolicy.prepareDirectory(root.path)
+        Issue.record("A mount directory with hidden and nested items was accepted")
+    } catch let error as SMBMountFailure {
+        #expect(error.recovery == .directory)
+        #expect(error.message.contains("2 项"))
+        #expect(error.message.contains("含隐藏项"))
+        #expect(error.message.contains(".DS_Store"))
+        #expect(error.message.contains("nested/"))
+        #expect(error.message.contains("重新挂载"))
+    }
+}
+
+@Test("Manual refresh clears only a resolved directory failure")
+@MainActor
+func smbManualRefreshClearsDirectoryFailure() {
+    let coordinator = SMBMountCoordinator(
+        registerSystemEvents: false,
+        snapshot: { [] },
+        mountAction: { _ in [] }
+    )
+    let value = profile()
+    coordinator.failures[value.id] = SMBMountFailure(message: "目录冲突", recovery: .directory)
+    coordinator.refresh(clearingDirectoryFailureFor: value.id)
+    #expect(coordinator.failures[value.id] == nil)
+
+    coordinator.failures[value.id] = SMBMountFailure(message: "网络错误", recovery: .networkSettings)
+    coordinator.refresh(clearingDirectoryFailureFor: value.id)
+    #expect(coordinator.failures[value.id] != nil)
 }
 
 @Test("SMB root boundaries reject prefix lookalikes and symlinks escaping the share")

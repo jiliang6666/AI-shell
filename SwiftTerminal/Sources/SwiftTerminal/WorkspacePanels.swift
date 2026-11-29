@@ -147,6 +147,11 @@ struct SavedCommandsPanel: View {
             let result = await LocalShellCommandRunner.run(expandedCommand, host: target, workingDirectory: command.workingDirectory)
             let duration = CommandTimingFormatter.elapsed(result.durationSeconds).map { " · 运行耗时 \($0)" } ?? ""
             output = "\(target?.displayName ?? "本机") · 退出码 \(result.exitCode)\(duration)\n\n\(result.output)"
+            CompletionNotifier.shared.notify(
+                title: "常用命令完成",
+                body: "\(target?.displayName ?? "本机")：\(command.name)",
+                identifier: "saved-command-\(command.id.uuidString)-\(UUID().uuidString)"
+            )
             busy = false
         }
     }
@@ -337,6 +342,11 @@ struct ExecutionHistoryPanel: View {
             )
             let duration = CommandTimingFormatter.elapsed(result.durationSeconds).map { " · 运行耗时 \($0)" } ?? ""
             rerunStatus = "\(host?.displayName ?? "本机") · 退出码 \(result.exitCode)\(duration)\n\(result.output)"
+            CompletionNotifier.shared.notify(
+                title: "历史命令完成",
+                body: "\(host?.displayName ?? "本机")：\(record.command)",
+                identifier: "history-command-\(record.id.uuidString)"
+            )
             rerunBusy = false
             refresh()
         }
@@ -400,7 +410,7 @@ struct SMBMountsPanel: View {
         let volume = coordinator.volume(for: profile)
         let busy = coordinator.busy.contains(profile.id)
         let hasFailure = coordinator.failures[profile.id] != nil
-        let connectionActionLabel = hasFailure ? "重试连接" : "挂载共享"
+        let connectionActionLabel = hasFailure ? "重新挂载" : "挂载共享"
         let connectionActionSymbol = hasFailure ? "arrow.clockwise.circle" : "arrow.down.to.line"
         let statusColor: Color = busy ? .blue : (volume != nil ? .green : (coordinator.failures[profile.id] != nil ? .orange : .secondary))
         let localAddress = volume?.path ?? (profile.mountMode == .custom ? profile.mountPath : "挂载后由 macOS 分配")
@@ -450,8 +460,12 @@ struct SMBMountsPanel: View {
                         .foregroundStyle(.orange)
                         .textSelection(.enabled)
 
-                    if failure.recovery == .systemMount {
-                        Button("使用系统挂载") { var edited = profile; edited.mountMode = .system; save(edited) }
+                    if failure.recovery == .systemMount || failure.recovery == .directory {
+                        Button(failure.recovery == .directory ? "改用系统挂载" : "使用系统挂载") {
+                            var edited = profile
+                            edited.mountMode = .system
+                            save(edited)
+                        }
                             .controlSize(.small)
                     }
                     if failure.recovery == .networkSettings {
@@ -467,6 +481,11 @@ struct SMBMountsPanel: View {
                                     .controlSize(.small)
                             }
                         }
+                    }
+                    if failure.recovery == .directory {
+                        Text("请清空上述项目后点“重新挂载”。刷新按钮只更新系统挂载状态，不会重试连接。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(12)
@@ -503,20 +522,21 @@ struct SMBMountsPanel: View {
                     Button {
                         Task { do { _ = try await coordinator.mount(profile) } catch { self.error = nil } }
                     } label: {
-                        Image(systemName: connectionActionSymbol)
+                        Label(connectionActionLabel, systemImage: connectionActionSymbol)
                     }
-                    .buttonStyle(.borderless)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .help(connectionActionLabel)
                     .accessibilityLabel(connectionActionLabel)
                 }
 
                 Button {
-                    coordinator.refresh()
+                    coordinator.refresh(clearingDirectoryFailureFor: profile.id)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.borderless)
-                .help("刷新挂载状态")
+                .help("检查系统挂载状态；已清理的本地目录错误会一并重置")
                 .accessibilityLabel("刷新挂载状态")
                 .disabled(busy)
 

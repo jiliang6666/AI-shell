@@ -15,6 +15,73 @@ enum FileVisibilityPolicy {
     }
 }
 
+enum SFTPPasswordPromptPolicy {
+    static let jumpHostCredentialMessage =
+        "已配置跳板时，文件页不会把目标主机密码交给 SSH 代理。请改用 SSH Agent、私钥，或在外部 SSH 配置中设置可用凭据。"
+
+    struct AuthenticationFailureState: Equatable {
+        let sessionPassword: String?
+        let hasSubmittedPassword: Bool
+        let showPasswordPrompt: Bool
+        let passwordMessage: String?
+        let errorMessage: String?
+    }
+
+    static func shouldPrompt(
+        host: SSHHost?,
+        sessionPassword: String?,
+        hasSubmittedPassword: Bool
+    ) -> Bool {
+        guard let host,
+              host.authentication == .password,
+              host.password.isEmpty,
+              sessionPassword == nil else { return false }
+        return host.trimmedJumpHost.isEmpty || !hasSubmittedPassword
+    }
+
+    static func authenticationFailureMessage(for host: SSHHost?) -> String? {
+        guard let host, host.authentication == .password else { return nil }
+        if !host.trimmedJumpHost.isEmpty {
+            return jumpHostCredentialMessage
+        }
+        return "认证没有通过。请重新输入密码；NAS 还需要允许 SFTP 访问。"
+    }
+
+    static func canManuallyRequestPassword(for host: SSHHost?, hasSubmittedPassword: Bool) -> Bool {
+        guard let host, host.authentication == .password else { return false }
+        return host.trimmedJumpHost.isEmpty || !hasSubmittedPassword
+    }
+
+    static func authenticationFailureState(
+        for error: Error,
+        host: SSHHost?,
+        hasSubmittedPassword: Bool
+    ) -> AuthenticationFailureState? {
+        guard isAuthenticationFailure(error),
+              let host,
+              let message = authenticationFailureMessage(for: host) else { return nil }
+        let usesJumpHost = !host.trimmedJumpHost.isEmpty
+        return AuthenticationFailureState(
+            sessionPassword: nil,
+            hasSubmittedPassword: usesJumpHost || hasSubmittedPassword,
+            showPasswordPrompt: !usesJumpHost,
+            passwordMessage: usesJumpHost ? nil : message,
+            errorMessage: usesJumpHost ? message : nil
+        )
+    }
+
+    private static func isAuthenticationFailure(_ error: Error) -> Bool {
+        if let fileOperationError = error as? FileOperationError,
+           case .authentication = fileOperationError {
+            return true
+        }
+        let message = error.localizedDescription
+        return message.localizedCaseInsensitiveContains("permission denied")
+            || message.localizedCaseInsensitiveContains("password")
+            || message.localizedCaseInsensitiveContains("authentication")
+    }
+}
+
 struct FileBrowserPanel: View {
     let host: SSHHost?
     let showHiddenFiles: Bool
@@ -53,6 +120,7 @@ struct FileBrowserPanel: View {
     @State private var pendingDelete: RemoteFileEntry?
     @State private var compactLayout = false
     @State private var sessionPassword: String?
+    @State private var hasSubmittedSessionPassword = false
     @State private var showPasswordPrompt = false
     @State private var passwordDraft = ""
     @State private var passwordMessage: String?
@@ -78,8 +146,17 @@ struct FileBrowserPanel: View {
     }
     private var canEditSelected: Bool { onQuote != nil && selected != nil && !preview.isEmpty }
     private var needsSessionPassword: Bool {
-        guard let host else { return false }
-        return host.authentication == .password && host.password.isEmpty && sessionPassword == nil
+        SFTPPasswordPromptPolicy.shouldPrompt(
+            host: host,
+            sessionPassword: sessionPassword,
+            hasSubmittedPassword: hasSubmittedSessionPassword
+        )
+    }
+    private var canManuallyRequestPassword: Bool {
+        SFTPPasswordPromptPolicy.canManuallyRequestPassword(
+            for: host,
+            hasSubmittedPassword: hasSubmittedSessionPassword
+        )
     }
 
     /// SFTP runs outside the interactive terminal, so a saved password is
@@ -188,6 +265,10 @@ struct FileBrowserPanel: View {
                 previewTask?.cancel()
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .fileTransferFinished)) { _ in
+            guard !needsSessionPassword, !busy else { return }
+            refresh()
+        }
         .sheet(isPresented: $showPasswordPrompt) {
             passwordSheet
         }
@@ -239,12 +320,12 @@ struct FileBrowserPanel: View {
                 Button { goUp() } label: { Image(systemName: "arrow.up") }
                     .help("返回上一级目录")
                 Button {
-                    showPasswordPrompt = true
+                    requestPasswordPrompt()
                 } label: {
                     Image(systemName: "key")
                 }
                 .help("输入此窗口使用的 SSH 密码")
-                .disabled(host?.authentication != .password)
+                .disabled(!canManuallyRequestPassword)
                 Button { nameEntry = .newFolder } label: { Image(systemName: "folder.badge.plus") }
                 .help("在当前目录新建文件夹")
                 .disabled(pathDraft != path || busy || !writeAllowed)
@@ -272,8 +353,9 @@ struct FileBrowserPanel: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 8)
-            Button("输入密码") { showPasswordPrompt = true }
+            Button("输入密码") { requestPasswordPrompt() }
                 .controlSize(.small)
+                .disabled(!canManuallyRequestPassword)
         }
         .padding(10)
         .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
@@ -648,17 +730,18 @@ struct FileBrowserPanel: View {
         let sources = panel.urls.map(\.path)
         guard !sources.isEmpty else { return }
         let directory = path
-        busy = true
         error = nil
-        Task {
-            do {
-                let saved = try await WorkspaceFileService.upload(host: effectiveHost, localPaths: sources, directory: directory, smb: try accessContext())
-                status = "已复制 \(saved.count) 个文件到 \(directory)：\n" + saved.joined(separator: "\n")
-                refresh()
-            } catch {
-                handle(error)
-            }
-            busy = false
+        do {
+            let count = FileTransferCenter.shared.enqueueUpload(
+                host: effectiveHost,
+                localPaths: sources,
+                directory: directory,
+                smb: try accessContext(),
+                targetName: targetName
+            )
+            status = "已加入传输队列：\(count) 个文件 → \(directory)"
+        } catch {
+            handle(error)
         }
     }
 
@@ -669,16 +752,18 @@ struct FileBrowserPanel: View {
         panel.message = "选择保存 \(entry.name) 的位置"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         let source = entryPath(entry)
-        busy = true
         error = nil
-        Task {
-            do {
-                let saved = try await WorkspaceFileService.download(host: effectiveHost, path: source, to: destination.path, smb: try accessContext())
-                status = "已保存到 \(saved)"
-            } catch {
-                handle(error)
-            }
-            busy = false
+        do {
+            FileTransferCenter.shared.enqueueDownload(
+                host: effectiveHost,
+                path: source,
+                localPath: destination.path,
+                smb: try accessContext(),
+                targetName: targetName
+            )
+            status = "已加入下载队列：\(entry.name) → \(destination.path)"
+        } catch {
+            handle(error)
         }
     }
 
@@ -690,6 +775,7 @@ struct FileBrowserPanel: View {
     private func submitPassword() {
         guard !passwordDraft.isEmpty else { return }
         sessionPassword = passwordDraft
+        hasSubmittedSessionPassword = true
         passwordDraft = ""
         passwordMessage = nil
         showPasswordPrompt = false
@@ -697,23 +783,29 @@ struct FileBrowserPanel: View {
         refresh()
     }
 
+    private func requestPasswordPrompt() {
+        guard canManuallyRequestPassword else { return }
+        showPasswordPrompt = true
+    }
+
     /// A transient SFTP connection can reject a password that the interactive
     /// terminal never needed to save. Ask in place instead of showing raw
     /// OpenSSH diagnostics.
     private func handle(_ error: Error) {
-        let message = error.localizedDescription
-        let needsPassword = message.localizedCaseInsensitiveContains("permission denied")
-            || message.localizedCaseInsensitiveContains("password")
-            || message.localizedCaseInsensitiveContains("authentication")
-        if needsPassword, host?.authentication == .password {
-            sessionPassword = nil
-            passwordDraft = ""
-            passwordMessage = "认证没有通过。请重新输入密码；NAS 还需要允许 SFTP 访问。"
-            showPasswordPrompt = true
-            self.error = nil
-        } else {
-            self.error = message
+        guard let failureState = SFTPPasswordPromptPolicy.authenticationFailureState(
+            for: error,
+            host: host,
+            hasSubmittedPassword: hasSubmittedSessionPassword
+        ) else {
+            self.error = error.localizedDescription
+            return
         }
+        sessionPassword = failureState.sessionPassword
+        hasSubmittedSessionPassword = failureState.hasSubmittedPassword
+        showPasswordPrompt = failureState.showPasswordPrompt
+        passwordDraft = ""
+        passwordMessage = failureState.passwordMessage
+        self.error = failureState.errorMessage
     }
 
     private func entryPath(_ entry: RemoteFileEntry) -> String {

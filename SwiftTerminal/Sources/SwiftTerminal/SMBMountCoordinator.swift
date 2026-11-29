@@ -113,8 +113,21 @@ enum SMBPathPolicy {
         guard fileManager.isReadableFile(atPath: path), fileManager.isWritableFile(atPath: path), fileManager.isExecutableFile(atPath: path) else {
             throw SMBMountFailure(message: "当前用户没有权限使用“\(path)”作为挂载位置。请在访达“显示简介 → 共享与权限”中检查权限，或选择可读写的空文件夹。", recovery: .directory, path: path)
         }
-        guard try fileManager.contentsOfDirectory(atPath: path).isEmpty else {
-            throw SMBMountFailure(message: "“\(path)”不是空文件夹，请选择其他位置。现有内容不会被覆盖。", recovery: .directory, path: path)
+        let contents = try fileManager.contentsOfDirectory(atPath: path)
+        guard contents.isEmpty else {
+            let preview = contents.sorted().prefix(4).map { name -> String in
+                let child = (path as NSString).appendingPathComponent(name)
+                var isDirectory: ObjCBool = false
+                let exists = fileManager.fileExists(atPath: child, isDirectory: &isDirectory)
+                return exists && isDirectory.boolValue ? "\(name)/" : name
+            }.joined(separator: "、")
+            let remainder = contents.count > 4 ? " 等" : ""
+            let hiddenHint = contents.contains { $0.hasPrefix(".") } ? "（含隐藏项）" : ""
+            throw SMBMountFailure(
+                message: "“\(path)”仍不是空文件夹，包含 \(contents.count) 项\(hiddenHint)：\(preview)\(remainder)。请删除其中的文件和子文件夹后重新挂载，或改用系统挂载。现有内容不会被覆盖。",
+                recovery: .directory,
+                path: path
+            )
         }
         return path
     }
@@ -384,7 +397,10 @@ final class SMBMountCoordinator {
         refresh()
     }
 
-    func refresh() {
+    func refresh(clearingDirectoryFailureFor profileID: UUID? = nil) {
+        if let profileID, failures[profileID]?.recovery == .directory {
+            failures[profileID] = nil
+        }
         volumes = snapshot(); refreshGeneration += 1
         let hosts = Set(volumes.compactMap { $0.identity?.server })
         guard !hosts.isEmpty else { return }

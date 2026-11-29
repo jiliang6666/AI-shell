@@ -34,6 +34,12 @@ final class ZhanqiaoApplicationDelegate: NSObject, NSApplicationDelegate {
         NSUpdateDynamicServices()
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            MCPManager.shared.stopAllAndWait()
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         // Settings, minimized windows and windows on disconnected screens are
         // not evidence that a usable workspace is in front of the user.

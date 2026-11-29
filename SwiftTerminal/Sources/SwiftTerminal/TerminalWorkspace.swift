@@ -16,6 +16,9 @@ struct TerminalSession: Identifiable {
         self.startingDirectory = startingDirectory
     }
     var title: String { host?.displayName ?? "本机" }
+    var resumableSessionName: String {
+        "zhanqiao-\(String(id.uuidString.prefix(8)).lowercased())"
+    }
 }
 
 enum WorkspacePage: String, CaseIterable, Identifiable {
@@ -91,6 +94,8 @@ enum TerminalSessionPolicy {
             || current.password != updated.password
             || current.privateKeyPath != updated.privateKeyPath
             || current.remoteShell != updated.remoteShell
+            || current.trimmedJumpHost != updated.trimmedJumpHost
+            || current.forwardRules != updated.forwardRules
     }
 
     static func applyingDisplayMetadata(from updated: SSHHost, to current: SSHHost) -> SSHHost {
@@ -260,6 +265,10 @@ struct TerminalWorkspace: View {
     @State private var closingSessionIDs = Set<UUID>()
     @State private var quickCommandRunningIDs = Set<UUID>()
     @State private var quickCommandNotices: [QuickCommandDurationNotice] = []
+    @State private var showCommandPalette = false
+    @State private var showTransferQueue = false
+    @State private var pendingCommandPaletteAction: (() -> Void)?
+    @ObservedObject private var fileTransfers = FileTransferCenter.shared
 
     init() {
         let restored = TerminalSessionStore.load(hosts: SSHHostStore.load())
@@ -337,6 +346,25 @@ struct TerminalWorkspace: View {
     private var ownsKeyWindow: Bool { workspaceWindowNumber != nil && workspaceWindowNumber == NSApp.keyWindow?.windowNumber }
 
     private var workspaceEvents: some View {
+        workspaceTabEvents
+            .onReceive(NotificationCenter.default.publisher(for: .preferencesChanged)) { _ in
+                preferences = AppPreferences.load()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in
+                guard ownsKeyWindow else { return }
+                setSidebarVisible(!showSidebar)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .toggleAssistant)) { _ in
+                guard ownsKeyWindow else { return }
+                setAssistantVisible(!showAssistant)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .showCommandPalette)) { _ in
+                guard ownsKeyWindow else { return }
+                showCommandPalette = true
+            }
+    }
+
+    private var workspaceTabEvents: some View {
         profileAwareLayout
             .frame(minWidth: 1, minHeight: 560)
             .background(Color(nsColor: .windowBackgroundColor))
@@ -372,21 +400,10 @@ struct TerminalWorkspace: View {
                     sidebarSelection = .page(.smb); page = .smb
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: .preferencesChanged)) { _ in
-                preferences = AppPreferences.load()
-            }
             .onReceive(NotificationCenter.default.publisher(for: .terminalHistoryDeleted)) { notification in
                 guard let id = notification.object as? UUID,
                       let session = sessions.first(where: { $0.id == id }) else { return }
                 removeClosedSession(session)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .toggleSidebar)) { _ in
-                guard ownsKeyWindow else { return }
-                setSidebarVisible(!showSidebar)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .toggleAssistant)) { _ in
-                guard ownsKeyWindow else { return }
-                setAssistantVisible(!showAssistant)
             }
     }
 
@@ -412,12 +429,26 @@ struct TerminalWorkspace: View {
                 SSHHostEditor(
                     host: presentation.host,
                     knownGroups: SSHHostGrouping.knownGroups(hosts),
+                    knownHosts: hosts,
                     isNewHost: presentation.isNewHost,
                     onSave: saveHost
                 )
                 // The editor stores its form model in @State; give each open a
                 // new identity so that state is initialized from this request.
                 .id(presentation.id)
+            }
+            .sheet(isPresented: $showCommandPalette, onDismiss: {
+                let action = pendingCommandPaletteAction
+                pendingCommandPaletteAction = nil
+                action?()
+            }) {
+                CommandPaletteView(entries: commandPaletteEntries) { entry in
+                    pendingCommandPaletteAction = entry.action
+                    showCommandPalette = false
+                }
+            }
+            .sheet(isPresented: $showTransferQueue) {
+                FileTransferQueueView()
             }
             .alert("删除 SSH 主机？", isPresented: deleteAlertBinding) {
                 Button("取消", role: .cancel) { pendingDelete = nil }
@@ -618,6 +649,37 @@ struct TerminalWorkspace: View {
 
         ToolbarItemGroup(placement: .primaryAction) {
             HStack(spacing: 14) {
+                Button {
+                    showCommandPalette = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 26, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .help("命令面板（⇧⌘P）")
+
+                Button {
+                    showTransferQueue = true
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: "arrow.up.arrow.down.circle")
+                            .font(.system(size: 13, weight: .medium))
+                        if fileTransfers.activeCount > 0 {
+                            Text("\(fileTransfers.activeCount)")
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(.red, in: Capsule())
+                                .offset(x: 7, y: -5)
+                        }
+                    }
+                    .frame(width: 26, height: 22)
+                    .contentShape(Rectangle())
+                }
+                .help(fileTransfers.activeCount == 0 ? "传输队列" : "传输队列（\(fileTransfers.activeCount) 个任务）")
+
                 Menu {
                     Button("新建本机终端") { addSession(host: nil) }
                     Button("添加 SSH 主机…") { beginAddHost() }
@@ -670,6 +732,199 @@ struct TerminalWorkspace: View {
             }
             .padding(.horizontal, 8)
         }
+    }
+
+    // MARK: - Command palette
+
+    private var commandPaletteEntries: [CommandPaletteEntry] {
+        var entries: [CommandPaletteEntry] = [
+            CommandPaletteEntry(
+                id: "page.terminal",
+                title: "终端",
+                subtitle: "返回当前终端",
+                systemImage: "terminal",
+                group: "页面",
+                keywords: ["terminal", "shell", "控制台"],
+                action: { selectPage(.terminal) }
+            ),
+            CommandPaletteEntry(
+                id: "page.files",
+                title: "文件",
+                subtitle: "浏览当前目标的文件",
+                systemImage: "folder",
+                group: "页面",
+                keywords: ["files", "sftp", "smb", "文件管理"],
+                action: { selectPage(.files) }
+            ),
+            CommandPaletteEntry(
+                id: "page.commands",
+                title: "常用命令",
+                subtitle: "打开命令模板库",
+                systemImage: "text.badge.plus",
+                group: "页面",
+                keywords: ["commands", "snippet", "命令库"],
+                action: { selectPage(.commands) }
+            ),
+            CommandPaletteEntry(
+                id: "page.connections",
+                title: "连接",
+                subtitle: "管理 SMB 共享挂载",
+                systemImage: "externaldrive.connected.to.line.below",
+                group: "页面",
+                keywords: ["smb", "mount", "共享", "连接"],
+                action: { selectPage(.smb) }
+            ),
+            CommandPaletteEntry(
+                id: "page.history",
+                title: "历史",
+                subtitle: "查看命令执行记录",
+                systemImage: "clock.arrow.circlepath",
+                group: "页面",
+                keywords: ["history", "记录", "日志"],
+                action: { selectPage(.history) }
+            ),
+            CommandPaletteEntry(
+                id: "action.newTerminal",
+                title: "新建本机终端",
+                subtitle: "创建新的本地 Shell 标签",
+                systemImage: "plus.square",
+                group: "操作",
+                keywords: ["new", "terminal", "tab", "新建"],
+                shortcut: "⌘T",
+                action: { addSession(host: nil) }
+            ),
+            CommandPaletteEntry(
+                id: "action.addHost",
+                title: "添加 SSH 主机",
+                subtitle: "保存新的远程连接",
+                systemImage: "server.rack",
+                group: "操作",
+                keywords: ["ssh", "host", "添加", "服务器"],
+                action: { beginAddHost() }
+            ),
+            CommandPaletteEntry(
+                id: "action.addSMB",
+                title: "添加 SMB 共享",
+                subtitle: "保存网络共享挂载资料",
+                systemImage: "externaldrive.badge.plus",
+                group: "操作",
+                keywords: ["smb", "nas", "mount", "共享"],
+                action: { smbDraft = .init(name: "", server: "", share: "", username: "", password: "", mountPath: "") }
+            ),
+            CommandPaletteEntry(
+                id: "action.transfers",
+                title: "传输队列",
+                subtitle: fileTransfers.activeCount == 0 ? "查看上传和下载任务" : "\(fileTransfers.activeCount) 个任务正在进行",
+                systemImage: "arrow.up.arrow.down.circle",
+                group: "操作",
+                keywords: ["transfer", "upload", "download", "上传", "下载"],
+                action: { showTransferQueue = true }
+            ),
+            CommandPaletteEntry(
+                id: "action.toggleSidebar",
+                title: showSidebar ? "隐藏侧边栏" : "显示侧边栏",
+                systemImage: "sidebar.leading",
+                group: "操作",
+                keywords: ["sidebar", "侧栏"],
+                shortcut: "⌃⌘S",
+                action: { setSidebarVisible(!showSidebar) }
+            ),
+            CommandPaletteEntry(
+                id: "action.toggleAssistant",
+                title: showAssistant ? "隐藏 AI 助手" : "显示 AI 助手",
+                systemImage: "sparkles",
+                group: "操作",
+                keywords: ["ai", "assistant", "助手"],
+                shortcut: "⌥⌘A",
+                action: { setAssistantVisible(!showAssistant) }
+            ),
+            CommandPaletteEntry(
+                id: "action.clearTerminal",
+                title: "清除终端",
+                subtitle: "清除当前终端屏幕与回滚内容",
+                systemImage: "eraser",
+                group: "操作",
+                keywords: ["clear", "clear screen", "清屏"],
+                shortcut: "⌘K",
+                action: {
+                    guard page == .terminal, !isSMBTarget, let id = selectedSession?.id else { return }
+                    terminalViews.clear(id: id)
+                }
+            ),
+            CommandPaletteEntry(
+                id: "action.closeTab",
+                title: "关闭当前终端标签",
+                systemImage: "xmark.square",
+                group: "操作",
+                keywords: ["close", "tab", "关闭"],
+                shortcut: "⌘W",
+                action: {
+                    guard let selectedSession else { return }
+                    closeSession(selectedSession)
+                }
+            ),
+            CommandPaletteEntry(
+                id: "action.settings",
+                title: "打开设置",
+                systemImage: "gearshape",
+                group: "操作",
+                keywords: ["settings", "preferences", "偏好设置"],
+                shortcut: "⌘,",
+                action: { openSettings() }
+            )
+        ]
+
+        entries += sessions.map { session in
+            CommandPaletteEntry(
+                id: "session.\(session.id.uuidString)",
+                title: session.title,
+                subtitle: session.host == nil ? "本机终端" : "SSH · \(session.host?.endpoint ?? "")",
+                systemImage: session.host == nil ? "laptopcomputer" : "network",
+                group: "终端会话",
+                keywords: [session.title, session.host?.address ?? "本机", "terminal"],
+                action: {
+                    selectedSessionID = session.id
+                    page = .terminal
+                    sidebarSelection = .session(session.id)
+                }
+            )
+        }
+
+        entries += hosts.map { host in
+            CommandPaletteEntry(
+                id: "host.\(host.id.uuidString)",
+                title: host.displayName,
+                subtitle: host.endpoint,
+                systemImage: "server.rack",
+                group: "SSH 主机",
+                keywords: [host.name, host.address, host.username, host.group],
+                action: { openHost(host) }
+            )
+        }
+
+        entries += workspaceData.smbMounts.map { profile in
+            CommandPaletteEntry(
+                id: "smb.\(profile.id.uuidString)",
+                title: profile.name,
+                subtitle: "\(profile.server) / \(profile.share)",
+                systemImage: "externaldrive",
+                group: "SMB 共享",
+                keywords: [profile.name, profile.server, profile.share],
+                action: { selectSMB(profile) }
+            )
+        }
+
+        return entries
+    }
+
+    private func selectPage(_ page: WorkspacePage) {
+        self.page = page
+        sidebarSelection = .page(page)
+    }
+
+    private func openSettings() {
+        if NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil) { return }
+        NSApp.sendAction(Selector(("showPreferencesWindow:")), to: nil, from: nil)
     }
 
     // MARK: - Quick commands
@@ -727,6 +982,11 @@ struct TerminalWorkspace: View {
                 let prefix = outcome.timedOut ? "快捷命令已中断" : "快捷命令完成"
                 let duration = CommandTimingFormatter.elapsed(outcome.durationSeconds)
                 showQuickCommandNotice(duration.map { "\(prefix) · 运行耗时 \($0)" } ?? prefix)
+                CompletionNotifier.shared.notify(
+                    title: prefix,
+                    body: "\(session.title)：\(command)",
+                    identifier: "quick-\(session.id.uuidString)-\(UUID().uuidString)"
+                )
             }
         }
         return nil
@@ -1198,6 +1458,10 @@ struct TerminalWorkspace: View {
                     VStack(spacing: 0) {
                         if let host = session.host {
                             sshConnectionBanner(session: session, host: host)
+                            SSHTunnelStatusBar(
+                                host: host,
+                                state: sshConnectionStates[session.id, default: .connecting]
+                            )
                         }
                         LocalTerminalView(
                             id: session.id,
@@ -1205,6 +1469,8 @@ struct TerminalWorkspace: View {
                             appearance: preferences.terminalAppearance,
                             workingDirectory: preferences.workingDirectory,
                             preferredWorkingDirectory: session.startingDirectory,
+                            resumableSessionName: preferences.resumableSessions ? session.resumableSessionName : nil,
+                            stableConnectionGeneration: session.id,
                             registerView: { terminalViews.register($0, proofSource: $1, for: session.id) },
                             onExit: { _ in
                                 guard sessionRestartTokens[session.id, default: 0] == restartToken else { return }
@@ -1378,6 +1644,9 @@ struct TerminalWorkspace: View {
         hosts = updatedHosts
         if !host.savePassword { SSHHostStore.deletePasswordFile(for: host.id) }
         updateSessionDisplayMetadata(for: host)
+        if let session = sessions.first(where: { $0.host?.id == host.id }) {
+            restartSessionIfConnectionChanged(session, for: host)
+        }
         if connect { addSession(host: host) }
     }
 

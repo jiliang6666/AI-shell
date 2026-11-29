@@ -26,7 +26,7 @@ enum SSHConnectionState: Equatable, Sendable {
 }
 
 enum SSHConnectionFailure: Equatable, Sendable {
-    case network, networkPermission, authentication, hostKey, other
+    case network, networkPermission, authentication, hostKey, forwarding, invalidConfiguration, other
 
     func message(address: String) -> String {
         switch self {
@@ -38,6 +38,8 @@ enum SSHConnectionFailure: Equatable, Sendable {
                 : "暂时无法连接主机，请检查网络和主机地址。"
         case .authentication: "认证未完成，请检查账号和认证资料。"
         case .hostKey: "主机身份校验未通过，请核对终端中的提示。"
+        case .forwarding: "端口转发未能建立：本地端口可能被占用，或远端拒绝了转发。请检查隧道配置后重连。"
+        case .invalidConfiguration: "跳板主机格式无效，请检查跳板配置后重试。"
         case .other: "连接未建立，请查看终端提示后重试。"
         }
     }
@@ -76,6 +78,13 @@ struct SSHConnectionProgress {
         let output = startupOutput.lowercased()
         if output.contains("connect to host") && output.contains("operation not permitted") {
             failure = .networkPermission
+        } else if output.contains("remote port forwarding failed")
+            || output.contains("cannot listen to port")
+            || output.contains("channel_setup_fwd_listener")
+            || output.contains("administratively prohibited")
+            || output.contains("bind: address already in use")
+            || output.contains("forwarding failed") {
+            failure = .forwarding
         } else if output.contains("connection timed out") || output.contains("operation timed out")
             || output.contains("no route to host") || output.contains("network is unreachable")
             || output.contains("connection refused") || output.contains("could not resolve hostname") {
@@ -106,6 +115,10 @@ struct SSHConnectionProgress {
         guard !state.canRetry else { return }
         state = (state == .connected || state == .terminalOpen) ? .disconnected : .failed(failure ?? .other)
         startupOutput = ""
+    }
+
+    mutating func fail(_ failure: SSHConnectionFailure) {
+        state = .failed(failure)
     }
 
     mutating func cancel() {

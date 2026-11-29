@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 /// A snippet of terminal or file content that the user explicitly attached to
 /// the next AI message. The source label is always carried along so the model
@@ -13,17 +14,22 @@ struct AIQuote: Identifiable, Equatable, Sendable {
 }
 
 enum FileOperationError: LocalizedError, Sendable {
+    case authentication(String)
     case invalidName(String)
     case notEmptyDirectory(String)
     case notFound(String)
     case unsupported(String)
+    case cleanupFailed(path: String, reason: String)
 
     var errorDescription: String? {
         switch self {
+        case .authentication(let message): return message
         case .invalidName(let message): return message
         case .notEmptyDirectory(let message): return message
         case .notFound(let message): return message
         case .unsupported(let message): return message
+        case .cleanupFailed(let path, let reason):
+            return "复制失败，且无法清理残留目标 \(path)：\(reason)"
         }
     }
 }
@@ -108,21 +114,124 @@ enum LocalFileOperations {
 
     /// Copies a file next to `directory`, appending a counter when the name is taken.
     @discardableResult
-    static func copy(_ source: String, into directory: String, fileManager: FileManager = .default) throws -> String {
+    static func copy(
+        _ source: String,
+        into directory: String,
+        fileManager: FileManager = .default,
+        chunkHandler: (() throws -> Void)? = nil,
+        metadataHandler: (@Sendable () throws -> Void)? = nil,
+        removeItem: (@Sendable (String) throws -> Void)? = nil
+    ) throws -> String {
         let name = try FileNamePolicy.validate(URL(fileURLWithPath: source).lastPathComponent)
         let destination = try uniqueDestination(for: name, in: directory, fileManager: fileManager)
-        try fileManager.copyItem(atPath: source, toPath: destination)
+        try copyCancellable(
+            source,
+            to: destination,
+            fileManager: fileManager,
+            chunkHandler: chunkHandler,
+            metadataHandler: metadataHandler,
+            removeItem: removeItem
+        )
         return destination
     }
 
     /// Copies a file to an exact destination, appending a counter when needed.
     @discardableResult
-    static func copy(_ source: String, to destination: String, fileManager: FileManager = .default) throws -> String {
+    static func copy(
+        _ source: String,
+        to destination: String,
+        fileManager: FileManager = .default,
+        chunkHandler: (() throws -> Void)? = nil,
+        metadataHandler: (@Sendable () throws -> Void)? = nil,
+        removeItem: (@Sendable (String) throws -> Void)? = nil
+    ) throws -> String {
         let directory = (destination as NSString).deletingLastPathComponent
         let name = try FileNamePolicy.validate((destination as NSString).lastPathComponent)
         let target = try uniqueDestination(for: name, in: directory, fileManager: fileManager)
-        try fileManager.copyItem(atPath: source, toPath: target)
+        try copyCancellable(
+            source,
+            to: target,
+            fileManager: fileManager,
+            chunkHandler: chunkHandler,
+            metadataHandler: metadataHandler,
+            removeItem: removeItem
+        )
         return target
+    }
+
+    private static func copyCancellable(
+        _ source: String,
+        to destination: String,
+        fileManager: FileManager,
+        chunkHandler: (() throws -> Void)?,
+        metadataHandler: (@Sendable () throws -> Void)?,
+        removeItem: (@Sendable (String) throws -> Void)?
+    ) throws {
+        var destinationCreated = false
+        do {
+            try Task.checkCancellation()
+            let sourceAttributes = try fileManager.attributesOfItem(atPath: source)
+            let type = sourceAttributes[.type] as? FileAttributeType
+            if type == .typeSymbolicLink {
+                let linkDestination = try fileManager.destinationOfSymbolicLink(atPath: source)
+                try Task.checkCancellation()
+                try fileManager.createSymbolicLink(atPath: destination, withDestinationPath: linkDestination)
+                destinationCreated = true
+                try Task.checkCancellation()
+                return
+            }
+            guard type == .typeRegular || type == .typeDirectory else {
+                throw FileOperationError.unsupported("不支持复制此类文件：\(source)")
+            }
+            if type == .typeDirectory {
+                try fileManager.createDirectory(atPath: destination, withIntermediateDirectories: false)
+                destinationCreated = true
+                for name in try fileManager.contentsOfDirectory(atPath: source) {
+                    try Task.checkCancellation()
+                    try copyCancellable(
+                        (source as NSString).appendingPathComponent(name),
+                        to: (destination as NSString).appendingPathComponent(name),
+                        fileManager: fileManager,
+                        chunkHandler: chunkHandler,
+                        metadataHandler: metadataHandler,
+                        removeItem: removeItem
+                    )
+                }
+            } else {
+                let input = try FileHandle(forReadingFrom: URL(fileURLWithPath: source))
+                defer { try? input.close() }
+                guard fileManager.createFile(atPath: destination, contents: nil) else {
+                    throw FileOperationError.unsupported("无法创建目标文件。")
+                }
+                destinationCreated = true
+                let output = try FileHandle(forWritingTo: URL(fileURLWithPath: destination))
+                defer { try? output.close() }
+                while true {
+                    try Task.checkCancellation()
+                    let chunk = try input.read(upToCount: 1_048_576) ?? Data()
+                    guard !chunk.isEmpty else { break }
+                    try output.write(contentsOf: chunk)
+                    try chunkHandler?()
+                }
+                try output.close()
+                try input.close()
+            }
+            try metadataHandler?()
+            try Task.checkCancellation()
+            let flags = copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC)
+            guard copyfile(source, destination, nil, flags) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try Task.checkCancellation()
+        } catch {
+            guard destinationCreated else { throw error }
+            do {
+                try removeItem?(destination) ?? fileManager.removeItem(atPath: destination)
+            } catch {
+                throw FileOperationError.cleanupFailed(path: destination, reason: error.localizedDescription)
+            }
+            throw error
+        }
     }
 
     static func uniqueDestination(
@@ -162,6 +271,7 @@ enum SFTPService {
 
     static func list(host: SSHHost, path: String) async throws -> [RemoteFileEntry] {
         let resolved = try await resolve(host: host, path: path)
+        try validateCommandPath(resolved)
         let output = cleanedOutput(try await run(host: host, commands: "ls -la \(quote(resolved))\nquit\n"))
         return output.split(whereSeparator: \.isNewline).compactMap { raw in
             let line = String(raw)
@@ -213,15 +323,18 @@ enum SFTPService {
     }
 
     static func upload(host: SSHHost, localPath: String, directory: String) async throws -> String {
+        try validateCommandPath(localPath)
         let resolvedDirectory = try await resolve(host: host, path: directory)
         let name = URL(fileURLWithPath: localPath).lastPathComponent
         let destination = joined(resolvedDirectory, name)
+        try validateCommandPath(destination)
         _ = try await run(host: host, commands: "put \(quote(localPath)) \(quote(destination))\nquit\n")
         return destination
     }
 
     static func download(host: SSHHost, path: String, to localPath: String) async throws {
         let resolved = try await resolve(host: host, path: path)
+        try validateCommandPath(localPath)
         _ = try await run(host: host, commands: "get \(quote(resolved)) \(quote(localPath))\nquit\n")
     }
 
@@ -232,6 +345,7 @@ enum SFTPService {
     /// `sftp` does not run a shell, so a leading `~` is expanded here once with
     /// the account's real home directory instead of being guessed.
     private static func resolve(host: SSHHost, path: String) async throws -> String {
+        try validateCommandPath(path)
         guard path == "~" || path.hasPrefix("~/") else { return path }
         let output = cleanedOutput(try await run(host: host, commands: "pwd\nquit\n"))
         let home = output.split(whereSeparator: \.isNewline)
@@ -245,11 +359,64 @@ enum SFTPService {
         guard let home else {
             throw FileOperationError.notFound("无法确认远端主目录，请在路径中填写绝对路径。")
         }
-        return path == "~" ? home : home + String(path.dropFirst())
+        let resolved = path == "~" ? home : home + String(path.dropFirst())
+        try validateCommandPath(resolved)
+        return resolved
+    }
+
+    static func validateCommandPath(_ path: String) throws {
+        guard !path.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
+            throw FileOperationError.invalidName("SFTP 路径不能包含换行符。")
+        }
     }
 
     private static func quote(_ value: String) -> String {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+    }
+
+    static func connectionEnvironment(
+        for host: SSHHost,
+        inheritedAgentSocket: String? = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"],
+        askpassEnvironment: [String: String] = [:]
+    ) -> [String: String] {
+        var environment = [
+            "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+            "USER": NSUserName(),
+            "LOGNAME": NSUserName(),
+            "LANG": "en_US.UTF-8"
+        ]
+        if let inheritedAgentSocket {
+            environment["SSH_AUTH_SOCK"] = inheritedAgentSocket
+        }
+        if SSHHostStore.canUseAutomaticAskpass(for: host) {
+            environment.merge(askpassEnvironment) { _, newValue in newValue }
+        }
+        return environment
+    }
+
+    static func connectionArguments(for host: SSHHost) throws -> [String] {
+        var arguments = ["-P", String(host.port), "-oStrictHostKeyChecking=yes", "-oConnectTimeout=15"]
+        arguments += try host.proxyJumpArgumentsValidated()
+        switch host.authentication {
+        case .password:
+            arguments += [
+                "-oPreferredAuthentications=password,keyboard-interactive",
+                "-oPubkeyAuthentication=no",
+                "-oNumberOfPasswordPrompts=1"
+            ]
+        case .privateKey:
+            arguments += ["-oPreferredAuthentications=publickey", "-i", (host.privateKeyPath as NSString).expandingTildeInPath]
+        case .agent:
+            arguments += ["-oPreferredAuthentications=publickey"]
+        }
+        arguments.append("\(host.username)@\(host.address)")
+        return arguments
+    }
+
+    static func authenticationFailure(for host: SSHHost, output: String) -> FileOperationError? {
+        guard host.authentication == .password,
+              output.localizedCaseInsensitiveContains("permission denied") else { return nil }
+        return .authentication("远端拒绝认证。请在文件页输入该主机的 SSH 密码；若密码确认无误，请检查 NAS 的 SFTP 与账号权限。")
     }
 
     private static func run(host: SSHHost, commands: String) async throws -> String {
@@ -264,40 +431,27 @@ enum SFTPService {
             // the askpass helper in that mode, so DSM rejects the connection
             // before the subsystem starts. Commands are fed through stdin
             // instead and the interactive prompt echoes are filtered out.
-            var arguments = ["-P", String(host.port), "-oStrictHostKeyChecking=yes", "-oConnectTimeout=15"]
-            switch host.authentication {
-            case .password:
-                arguments += [
-                    "-oPreferredAuthentications=password,keyboard-interactive",
-                    "-oPubkeyAuthentication=no",
-                    "-oNumberOfPasswordPrompts=1"
-                ]
-            case .privateKey:
-                arguments += ["-oPreferredAuthentications=publickey", "-i", (host.privateKeyPath as NSString).expandingTildeInPath]
-            case .agent:
-                arguments += ["-oPreferredAuthentications=publickey"]
-            }
-            arguments += ["\(host.username)@\(host.address)"]
-            task.arguments = arguments
+            task.arguments = try connectionArguments(for: host)
             task.standardInput = input
             task.standardOutput = output
             task.standardError = output
-            var environment = ["HOME": FileManager.default.homeDirectoryForCurrentUser.path, "USER": NSUserName(), "LOGNAME": NSUserName(), "LANG": "en_US.UTF-8"]
-            if let socket = ProcessInfo.processInfo.environment["SSH_AUTH_SOCK"] { environment["SSH_AUTH_SOCK"] = socket }
             var transientCredential: URL?
-            if host.authentication == .password, !host.password.isEmpty {
+            var askpassEnvironment: [String: String] = [:]
+            if SSHHostStore.canUseAutomaticAskpass(for: host) {
                 let helper = try SSHHostStore.ensureAskpassHelper()
                 let credential = FileManager.default.temporaryDirectory
                     .appendingPathComponent("SwiftTerminal-\(UUID().uuidString).askpass")
                 try Data(host.password.utf8).write(to: credential, options: .atomic)
                 try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credential.path)
                 transientCredential = credential
-                environment["SSH_ASKPASS"] = helper.path
-                environment["SSH_ASKPASS_REQUIRE"] = "force"
-                environment["DISPLAY"] = "SwiftTerminal"
-                environment["SWIFTTERMINAL_SSH_PASSWORD_FILE"] = credential.path
+                askpassEnvironment = [
+                    "SSH_ASKPASS": helper.path,
+                    "SSH_ASKPASS_REQUIRE": "force",
+                    "DISPLAY": "SwiftTerminal",
+                    "SWIFTTERMINAL_SSH_PASSWORD_FILE": credential.path
+                ]
             }
-            task.environment = environment
+            task.environment = connectionEnvironment(for: host, askpassEnvironment: askpassEnvironment)
             defer { if let transientCredential { try? FileManager.default.removeItem(at: transientCredential) } }
             try state.start()
             DispatchQueue.global().asyncAfter(deadline: .now() + 180) {
@@ -310,8 +464,8 @@ enum SFTPService {
             if state.didTimeOut { throw FileOperationError.unsupported("SFTP 操作超过 180 秒，已停止。") }
             let result = String(decoding: data, as: UTF8.self)
             guard task.terminationStatus == 0 else {
-                if result.localizedCaseInsensitiveContains("permission denied"), host.authentication == .password {
-                    throw FileOperationError.unsupported("远端拒绝认证。请在文件页输入该主机的 SSH 密码；若密码确认无误，请检查 NAS 的 SFTP 与账号权限。")
+                if let authenticationFailure = authenticationFailure(for: host, output: result) {
+                    throw authenticationFailure
                 }
                 throw NSError(domain: "SwiftTerminal.SFTP", code: Int(task.terminationStatus), userInfo: [NSLocalizedDescriptionKey: result.isEmpty ? "SFTP 操作失败。请先在 SSH 终端确认主机指纹。" : result])
             }
@@ -401,24 +555,70 @@ enum WorkspaceFileService {
     }
 
     @discardableResult
-    static func upload(host: SSHHost?, localPaths: [String], directory: String, smb: SMBFileContext? = nil) async throws -> [String] {
+    static func upload(
+        host: SSHHost?,
+        localPaths: [String],
+        directory: String,
+        smb: SMBFileContext? = nil,
+        copyChunkHandler: (@Sendable () throws -> Void)? = nil,
+        copyMetadataHandler: (@Sendable () throws -> Void)? = nil,
+        copyRemoveItem: (@Sendable (String) throws -> Void)? = nil
+    ) async throws -> [String] {
         var results: [String] = []
         for localPath in localPaths {
             if let host {
                 results.append(try await SFTPService.upload(host: host, localPath: localPath, directory: directory))
             } else {
-                results.append(try await Task.detached { let lease = try smb?.lease(directory, writing: true); defer { lease?.close() }; return try LocalFileOperations.copy(localPath, into: directory) }.value)
+                let copyTask = Task.detached {
+                    let lease = try smb?.lease(directory, writing: true)
+                    defer { lease?.close() }
+                    return try LocalFileOperations.copy(
+                        localPath,
+                        into: directory,
+                        chunkHandler: copyChunkHandler,
+                        metadataHandler: copyMetadataHandler,
+                        removeItem: copyRemoveItem
+                    )
+                }
+                results.append(try await withTaskCancellationHandler {
+                    try await copyTask.value
+                } onCancel: {
+                    copyTask.cancel()
+                })
             }
         }
         return results
     }
 
     @discardableResult
-    static func download(host: SSHHost?, path: String, to localPath: String, smb: SMBFileContext? = nil) async throws -> String {
+    static func download(
+        host: SSHHost?,
+        path: String,
+        to localPath: String,
+        smb: SMBFileContext? = nil,
+        copyChunkHandler: (@Sendable () throws -> Void)? = nil,
+        copyMetadataHandler: (@Sendable () throws -> Void)? = nil,
+        copyRemoveItem: (@Sendable (String) throws -> Void)? = nil
+    ) async throws -> String {
         if let host {
             try await SFTPService.download(host: host, path: path, to: localPath)
             return localPath
         }
-        return try await Task.detached { let lease = try smb?.lease(path); defer { lease?.close() }; return try LocalFileOperations.copy(path, to: localPath) }.value
+        let copyTask = Task.detached {
+            let lease = try smb?.lease(path)
+            defer { lease?.close() }
+            return try LocalFileOperations.copy(
+                path,
+                to: localPath,
+                chunkHandler: copyChunkHandler,
+                metadataHandler: copyMetadataHandler,
+                removeItem: copyRemoveItem
+            )
+        }
+        return try await withTaskCancellationHandler {
+            try await copyTask.value
+        } onCancel: {
+            copyTask.cancel()
+        }
     }
 }

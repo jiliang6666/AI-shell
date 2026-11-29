@@ -121,11 +121,18 @@ struct AICommandOutputCard: View {
                     .foregroundStyle(statusColor)
                     .fixedSize()
             }
+            if let receiptID = presentation.receiptID {
+                Text("MCP 回执 \(receiptID)")
+                    .font(.system(size: max(11, fontSize - 2), design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("ai.mcp.receipt")
+            }
             if presentation.isPartial {
                 Text("日志有省略")
                     .font(.system(size: max(12, fontSize - 1))).foregroundStyle(.secondary)
             }
-            DisclosureGroup("命令与运行日志", isExpanded: $expanded) {
+            DisclosureGroup(presentation.isMCP ? "参数与返回" : "命令与运行日志", isExpanded: $expanded) {
                 VStack(alignment: .leading, spacing: 8) {
                     if let command = presentation.command { AICommandPreview(command: command, fontSize: fontSize) }
                     if presentation.showsRunDuration, let runDuration = presentation.runDurationText {
@@ -149,6 +156,55 @@ struct AICommandOutputCard: View {
         .padding(11)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
         .accessibilityIdentifier("ai.command.result")
+    }
+}
+
+struct AIMCPConfirmationCard: View {
+    let pending: PendingMCPCall
+    var fontSize: Double = 14
+    var onApprove: () -> Void
+    var onReject: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("等待你确认 MCP 调用", systemImage: "puzzlepiece.extension.fill")
+                .font(.system(size: fontSize, weight: .semibold))
+                .foregroundStyle(.orange)
+            Text(pending.descriptor.tool.displayName)
+                .font(.system(size: fontSize))
+            HStack {
+                Label(pending.descriptor.serverName, systemImage: "server.rack")
+                Spacer(minLength: 6)
+                Text(pending.descriptor.isReadOnly ? "只读工具" : "可能修改状态")
+            }
+            .font(.system(size: max(12, fontSize - 1)))
+            .foregroundStyle(.secondary)
+            if let description = pending.descriptor.tool.description,
+               !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(description)
+                    .font(.system(size: max(12, fontSize - 1)))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            AICommandPreview(command: pending.prettyArguments, fontSize: fontSize)
+            Text("工具「\(pending.descriptor.tool.name)」不在白名单时不会执行；执行结果会附带回执编号写入对话。")
+                .font(.system(size: max(11, fontSize - 2)))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Button("允许调用", action: onApprove)
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("ai.mcp.approve")
+                Button("拒绝", action: onReject)
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("ai.mcp.reject")
+            }
+            .controlSize(.regular)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+        .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color.orange.opacity(0.4)) }
+        .accessibilityIdentifier("ai.mcp.confirmation")
     }
 }
 

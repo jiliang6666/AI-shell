@@ -1,6 +1,192 @@
 import Darwin
 import Foundation
 
+enum SSHHostConfigurationError: Error, LocalizedError, Equatable, Sendable {
+    case invalidJumpHost
+    case passwordAskpassUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidJumpHost:
+            "跳板主机格式无效。使用 user@host:port，多级跳板用逗号分隔。"
+        case .passwordAskpassUnavailable:
+            "配置跳板后不会向 SSH 代理提供目标主机保存的密码。"
+        }
+    }
+}
+
+enum SSHHostAddress {
+    static func openSSHHost(_ value: String) -> String {
+        guard let address = normalizedIPv6Value(value) else { return value }
+        return "[\(address)]"
+    }
+
+    static func isIPv6Literal(_ value: String) -> Bool {
+        guard !value.hasPrefix("["), !value.hasSuffix("]") else { return false }
+        return normalizedIPv6Value(value) != nil
+    }
+
+    static func hasValidIPv6ScopeIfPresent(_ value: String) -> Bool {
+        !value.contains("%") || normalizedIPv6Value(value) != nil
+    }
+
+    private static func normalizedIPv6Value(_ value: String) -> String? {
+        let addressValue: String
+        if value.hasPrefix("[") || value.hasSuffix("]") {
+            guard value.hasPrefix("["), value.hasSuffix("]"), value.count > 2 else { return nil }
+            addressValue = String(value.dropFirst().dropLast())
+        } else {
+            addressValue = value
+        }
+        guard !addressValue.contains("["), !addressValue.contains("]") else { return nil }
+
+        let addressAndScope = addressValue.split(separator: "%", omittingEmptySubsequences: false)
+        guard (1...2).contains(addressAndScope.count),
+              let addressPart = addressAndScope.first,
+              !addressPart.isEmpty else { return nil }
+        if addressAndScope.count == 2 {
+            let scope = addressAndScope[1]
+            guard !scope.isEmpty,
+                  scope.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }) else {
+                return nil
+            }
+        }
+
+        var ipv6Address = in6_addr()
+        guard String(addressPart).withCString({ inet_pton(AF_INET6, $0, &ipv6Address) == 1 }) else {
+            return nil
+        }
+        return addressValue
+    }
+}
+
+/// One OpenSSH port-forward rule. Rules are stored with the host and applied
+/// every time the session connects; disabling a rule keeps it for later.
+struct SSHForwardRule: Codable, Identifiable, Equatable, Sendable {
+    enum Kind: String, Codable, CaseIterable, Identifiable, Sendable {
+        case local, remote, dynamic
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .local: "本地转发"
+            case .remote: "远程转发"
+            case .dynamic: "动态代理"
+            }
+        }
+
+        var flag: String {
+            switch self {
+            case .local: "-L"
+            case .remote: "-R"
+            case .dynamic: "-D"
+            }
+        }
+
+        var detail: String {
+            switch self {
+            case .local: "把本机端口映射到远端可访问的地址"
+            case .remote: "把远端端口映射到本机可访问的地址"
+            case .dynamic: "在本地启动 SOCKS5 代理，经 SSH 访问内网"
+            }
+        }
+
+        var needsDestination: Bool { self != .dynamic }
+    }
+
+    var id = UUID()
+    var kind: Kind = .local
+    var bindAddress = "127.0.0.1"
+    var bindPort = 8080
+    var destinationHost = ""
+    var destinationPort = 80
+    var isEnabled = true
+
+    init(
+        id: UUID = UUID(),
+        kind: Kind = .local,
+        bindAddress: String = "127.0.0.1",
+        bindPort: Int = 8080,
+        destinationHost: String = "",
+        destinationPort: Int = 80,
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.kind = kind
+        self.bindAddress = bindAddress
+        self.bindPort = bindPort
+        self.destinationHost = destinationHost
+        self.destinationPort = destinationPort
+        self.isEnabled = isEnabled
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, bindAddress, bindPort, destinationHost, destinationPort, isEnabled
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        kind = try values.decodeIfPresent(Kind.self, forKey: .kind) ?? .local
+        bindAddress = try values.decodeIfPresent(String.self, forKey: .bindAddress) ?? "127.0.0.1"
+        bindPort = try values.decodeIfPresent(Int.self, forKey: .bindPort) ?? 8080
+        destinationHost = try values.decodeIfPresent(String.self, forKey: .destinationHost) ?? ""
+        destinationPort = try values.decodeIfPresent(Int.self, forKey: .destinationPort) ?? 80
+        isEnabled = try values.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+    }
+
+    var trimmedBindAddress: String {
+        bindAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var trimmedDestinationHost: String {
+        destinationHost.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func endpointHost(_ value: String) -> String {
+        SSHHostAddress.openSSHHost(value)
+    }
+
+    private static func isSafeToken(_ value: String) -> Bool {
+        !value.isEmpty
+            && !value.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "," })
+            && SSHHostAddress.hasValidIPv6ScopeIfPresent(value)
+    }
+
+    var isValid: Bool {
+        guard (1...65_535).contains(bindPort),
+              trimmedBindAddress.isEmpty || Self.isSafeToken(trimmedBindAddress) else { return false }
+        guard kind.needsDestination else { return true }
+        return (1...65_535).contains(destinationPort) && Self.isSafeToken(trimmedDestinationHost)
+    }
+
+    var listenEndpoint: String {
+        trimmedBindAddress.isEmpty ? "\(bindPort)" : "\(Self.endpointHost(trimmedBindAddress)):\(bindPort)"
+    }
+
+    var summary: String {
+        switch kind {
+        case .dynamic:
+            "SOCKS5 \(listenEndpoint)"
+        case .local, .remote:
+            "\(listenEndpoint) → \(trimmedDestinationHost):\(destinationPort)"
+        }
+    }
+
+    /// Arguments are passed as separate argv entries, so no shell quoting is
+    /// involved; validation only guards the OpenSSH forward syntax.
+    var arguments: [String]? {
+        guard isValid else { return nil }
+        switch kind {
+        case .dynamic:
+            return [kind.flag, listenEndpoint]
+        case .local, .remote:
+            return [kind.flag, "\(listenEndpoint):\(Self.endpointHost(trimmedDestinationHost)):\(destinationPort)"]
+        }
+    }
+}
+
 struct SSHHost: Codable, Identifiable, Equatable, Sendable {
     var id: UUID = UUID()
     var name: String
@@ -13,6 +199,8 @@ struct SSHHost: Codable, Identifiable, Equatable, Sendable {
     var savePassword = true
     var group = ""
     var remoteShell = "bash"
+    var jumpHost = ""
+    var forwardRules: [SSHForwardRule] = []
 
     init(
         id: UUID = UUID(),
@@ -26,7 +214,9 @@ struct SSHHost: Codable, Identifiable, Equatable, Sendable {
         savePassword: Bool = true,
         group: String = ""
         ,
-        remoteShell: String = "bash"
+        remoteShell: String = "bash",
+        jumpHost: String = "",
+        forwardRules: [SSHForwardRule] = []
     ) {
         self.id = id
         self.name = name
@@ -39,6 +229,8 @@ struct SSHHost: Codable, Identifiable, Equatable, Sendable {
         self.savePassword = savePassword
         self.group = group
         self.remoteShell = remoteShell
+        self.jumpHost = jumpHost
+        self.forwardRules = forwardRules
     }
 
     enum Authentication: String, Codable, CaseIterable, Identifiable, Sendable {
@@ -51,11 +243,24 @@ struct SSHHost: Codable, Identifiable, Equatable, Sendable {
     var displayName: String { name.isEmpty ? address : name }
     var endpoint: String { "\(username)@\(address):\(port)" }
     var trimmedGroup: String { group.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var trimmedJumpHost: String { jumpHost.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var enabledForwardRules: [SSHForwardRule] {
+        forwardRules.filter { $0.isEnabled && $0.isValid }
+    }
+
+    static func proxyJumpHop(username: String, address: String, port: Int) -> String {
+        "\(username)@\(SSHHostAddress.openSSHHost(address)):\(port)"
+    }
+
+    var proxyJumpArguments: [String] {
+        guard !trimmedJumpHost.isEmpty else { return [] }
+        return ["-J", trimmedJumpHost]
+    }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, address, username, port, authentication
         case password, privateKeyPath, savePassword, group
-        case remoteShell
+        case remoteShell, jumpHost, forwardRules
     }
 
     /// Older `hosts.json` files have no `group` key; every field falls back to
@@ -73,6 +278,90 @@ struct SSHHost: Codable, Identifiable, Equatable, Sendable {
         savePassword = try values.decodeIfPresent(Bool.self, forKey: .savePassword) ?? true
         group = try values.decodeIfPresent(String.self, forKey: .group) ?? ""
         remoteShell = try values.decodeIfPresent(String.self, forKey: .remoteShell) ?? "bash"
+        jumpHost = try values.decodeIfPresent(String.self, forKey: .jumpHost) ?? ""
+        forwardRules = try values.decodeIfPresent([SSHForwardRule].self, forKey: .forwardRules) ?? []
+    }
+
+    /// Accepts the `ProxyJump` syntax: `[user@]host[:port]`, optionally a
+    /// comma-separated chain.
+    static func isValidJumpHost(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let hops = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+        return !hops.isEmpty && hops.allSatisfy { isValidJumpHop(String($0)) }
+    }
+
+    func proxyJumpArgumentsValidated() throws -> [String] {
+        guard Self.isValidJumpHost(trimmedJumpHost) else {
+            throw SSHHostConfigurationError.invalidJumpHost
+        }
+        return proxyJumpArguments
+    }
+
+    static func isValidJumpHop(_ hop: String) -> Bool {
+        guard !hop.isEmpty,
+              !hop.contains(where: { character in
+                  character.isWhitespace || character.isNewline
+                      || character.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+              }) else { return false }
+        let userAndHost = hop.split(separator: "@", omittingEmptySubsequences: false)
+        guard userAndHost.count <= 2 else { return false }
+        if userAndHost.count == 2 {
+            let username = String(userAndHost[0])
+            guard !username.isEmpty,
+                  username.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-+".contains($0)) }) else {
+                return false
+            }
+        }
+        let hostPort = String(userAndHost.last ?? "")
+        guard !hostPort.isEmpty, !hostPort.hasPrefix("-") else { return false }
+
+        let hostname: String
+        if hostPort.hasPrefix("[") {
+            guard let closingBracket = hostPort.firstIndex(of: "]") else { return false }
+            let address = String(hostPort[hostPort.index(after: hostPort.startIndex)..<closingBracket])
+            guard SSHHostAddress.isIPv6Literal(address) else { return false }
+            let suffix = hostPort[hostPort.index(after: closingBracket)...]
+            if suffix.isEmpty {
+                return true
+            }
+            guard suffix.first == ":" else { return false }
+            return isValidJumpPort(String(suffix.dropFirst()))
+        }
+
+        let colons = hostPort.indices.filter { hostPort[$0] == ":" }
+        if colons.count > 1 { return false }
+        if let colon = colons.first {
+            hostname = String(hostPort[..<colon])
+            guard isValidJumpPort(String(hostPort[hostPort.index(after: colon)...])) else { return false }
+        } else {
+            hostname = hostPort
+        }
+        return isValidJumpHostname(hostname)
+    }
+
+    private static func isValidJumpPort(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = Int(value) else { return false }
+        return (1...65_535).contains(port)
+    }
+
+    private static func isValidJumpHostname(_ value: String) -> Bool {
+        guard !value.isEmpty, value.utf8.count <= 253,
+              value.unicodeScalars.allSatisfy({ $0.isASCII }) else { return false }
+        let hostname = value.hasSuffix(".") ? String(value.dropLast()) : value
+        let labels = hostname.split(separator: ".", omittingEmptySubsequences: false)
+        guard !labels.isEmpty else { return false }
+        if hostname.contains("."), hostname.utf8.allSatisfy({ (48...57).contains($0) || $0 == 46 }) {
+            var address = in_addr()
+            return hostname.withCString { inet_pton(AF_INET, $0, &address) == 1 }
+        }
+        return labels.allSatisfy { label in
+            guard (1...63).contains(label.utf8.count),
+                  let first = label.first, let last = label.last,
+                  first != "-", last != "-" else { return false }
+            return label.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        }
     }
 }
 
@@ -203,6 +492,9 @@ enum SSHHostStore {
         generation: UUID,
         processIdentifier: Int32 = ProcessInfo.processInfo.processIdentifier
     ) throws -> AskpassConfiguration {
+        guard canUseAutomaticAskpass(for: host) else {
+            throw SSHHostConfigurationError.passwordAskpassUnavailable
+        }
         let helper = try ensureAskpassHelper()
         let credential = runtimeCredentialFile(
             for: host.id,
@@ -225,6 +517,12 @@ enum SSHHostStore {
             ],
             credentialFile: credential
         )
+    }
+
+    static func canUseAutomaticAskpass(for host: SSHHost) -> Bool {
+        host.authentication == .password
+            && !host.password.isEmpty
+            && host.trimmedJumpHost.isEmpty
     }
 
     static func deleteRuntimePasswordFile(_ credential: URL) {
@@ -270,6 +568,8 @@ struct AppPreferences: Codable, Equatable {
     var showHiddenFiles = false
     var keepRecentTurns = 4
     var triggerRatio = 0.8
+    var completionNotificationsEnabled = true
+    var resumableSessions = false
     /// How long the assistant waits for a terminal to come back to a prompt
     /// with no pending input before it refuses to type a command into it.
     var aiReadinessTimeoutSeconds = AIReadinessTimeout.defaultSeconds
@@ -291,6 +591,7 @@ struct AppPreferences: Codable, Equatable {
         case shellPath, startDirectory, terminalPaletteID, terminalCursorID, scrollbackLines
         case showHiddenFiles
         case keepRecentTurns, triggerRatio, aiReadinessTimeoutSeconds
+        case completionNotificationsEnabled, resumableSessions
     }
 
     init() {}
@@ -312,6 +613,8 @@ struct AppPreferences: Codable, Equatable {
         showHiddenFiles = try values.decodeIfPresent(Bool.self, forKey: .showHiddenFiles) ?? false
         keepRecentTurns = try values.decodeIfPresent(Int.self, forKey: .keepRecentTurns) ?? 4
         triggerRatio = try values.decodeIfPresent(Double.self, forKey: .triggerRatio) ?? 0.8
+        completionNotificationsEnabled = try values.decodeIfPresent(Bool.self, forKey: .completionNotificationsEnabled) ?? true
+        resumableSessions = try values.decodeIfPresent(Bool.self, forKey: .resumableSessions) ?? false
         let readiness = try values.decodeIfPresent(Int.self, forKey: .aiReadinessTimeoutSeconds) ?? AIReadinessTimeout.defaultSeconds
         aiReadinessTimeoutSeconds = AIReadinessTimeout.clamp(readiness)
     }

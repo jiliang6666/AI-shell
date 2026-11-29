@@ -28,6 +28,8 @@ struct SettingsView: View {
                 .tabItem { Label("终端", systemImage: "terminal") }
             modelTab
                 .tabItem { Label("模型", systemImage: "sparkles") }
+            MCPToolsSettingsPanel()
+                .tabItem { Label("MCP", systemImage: "puzzlepiece.extension") }
             UpdateSettingsPanel(updater: .shared)
                 .tabItem { Label("更新", systemImage: "arrow.down.circle") }
             dataTab
@@ -37,6 +39,9 @@ struct SettingsView: View {
         .task { reloadProfiles() }
         .onReceive(NotificationCenter.default.publisher(for: .modelProfilesChanged)) { _ in reloadProfiles() }
         .onChange(of: preferences) { _, _ in persist() }
+        .onChange(of: preferences.completionNotificationsEnabled) { _, enabled in
+            if enabled { CompletionNotifier.shared.requestAuthorizationIfNeeded() }
+        }
         .confirmationDialog(
             pendingClear == 0 ? "清除所有命令历史？" : "清除所有 AI 对话？",
             isPresented: Binding(get: { pendingClear != nil }, set: { if !$0 { pendingClear = nil } }),
@@ -125,6 +130,12 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            Section("通知") {
+                Toggle("任务完成时通知", isOn: $preferences.completionNotificationsEnabled)
+                Text("AI 任务、快捷命令和文件传输在应用不活跃时发送系统通知，并在 Dock 中请求注意。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
     }
@@ -182,6 +193,12 @@ struct SettingsView: View {
                     Text("10,000 行").tag(10_000)
                     Text("50,000 行").tag(50_000)
                 }
+            }
+            Section("会话恢复") {
+                Toggle("使用 tmux 保持会话", isOn: $preferences.resumableSessions)
+                Text("本机与 SSH 终端会在 tmux 可用时创建可恢复会话。退出应用后，重新打开同一标签会尝试重新连接；未安装 tmux 时自动退回普通会话。设置对新建或重连的终端生效。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)

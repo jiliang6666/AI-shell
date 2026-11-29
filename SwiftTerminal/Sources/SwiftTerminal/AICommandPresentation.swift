@@ -31,6 +31,25 @@ struct AICommandResultMetadata: Codable, Equatable, Sendable {
     var omittedBytes: Int64 = 0
     var durationSeconds: TimeInterval?
     var totalDurationSeconds: TimeInterval?
+    var toolName: String?
+    var receiptID: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case status, command, purpose, omittedBytes, durationSeconds, totalDurationSeconds
+        case toolName, receiptID
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        status = try values.decodeIfPresent(AICommandStatus.self, forKey: .status) ?? .information
+        command = try values.decodeIfPresent(String.self, forKey: .command)
+        purpose = try values.decodeIfPresent(String.self, forKey: .purpose)
+        omittedBytes = try values.decodeIfPresent(Int64.self, forKey: .omittedBytes) ?? 0
+        durationSeconds = try values.decodeIfPresent(TimeInterval.self, forKey: .durationSeconds)
+        totalDurationSeconds = try values.decodeIfPresent(TimeInterval.self, forKey: .totalDurationSeconds)
+        toolName = try values.decodeIfPresent(String.self, forKey: .toolName)
+        receiptID = try values.decodeIfPresent(String.self, forKey: .receiptID)
+    }
 
     init(result: ShellCommandResult, proposal: ProposedShellCommand) {
         status = result.timedOut ? .timedOut : (result.exitCodeUnknown ? .unknown : (result.exitCode == 0 ? .completed : .failed))
@@ -39,6 +58,7 @@ struct AICommandResultMetadata: Codable, Equatable, Sendable {
         omittedBytes = result.omittedBytes
         durationSeconds = result.durationSeconds
         totalDurationSeconds = result.totalDurationSeconds
+        toolName = proposal.toolName
     }
 
     init(
@@ -47,7 +67,9 @@ struct AICommandResultMetadata: Codable, Equatable, Sendable {
         purpose: String? = nil,
         omittedBytes: Int64 = 0,
         durationSeconds: TimeInterval? = nil,
-        totalDurationSeconds: TimeInterval? = nil
+        totalDurationSeconds: TimeInterval? = nil,
+        toolName: String? = nil,
+        receiptID: String? = nil
     ) {
         self.status = status
         self.command = command
@@ -55,6 +77,8 @@ struct AICommandResultMetadata: Codable, Equatable, Sendable {
         self.omittedBytes = omittedBytes
         self.durationSeconds = durationSeconds
         self.totalDurationSeconds = totalDurationSeconds
+        self.toolName = toolName
+        self.receiptID = receiptID
     }
 }
 
@@ -66,6 +90,8 @@ struct AICommandResultPresentation {
     var isPartial: Bool
     var durationSeconds: TimeInterval?
     var totalDurationSeconds: TimeInterval?
+    var toolName: String?
+    var receiptID: String?
 
     init(message: ChatMessage, descriptor: AITranscriptCommandDescriptor? = nil) {
         let parsed = Self.envelope(message.content ?? "")
@@ -76,7 +102,11 @@ struct AICommandResultPresentation {
         isPartial = (message.commandResult?.omittedBytes ?? 0) > 0
         durationSeconds = message.commandResult?.durationSeconds
         totalDurationSeconds = message.commandResult?.totalDurationSeconds
+        toolName = message.commandResult?.toolName
+        receiptID = message.commandResult?.receiptID
     }
+
+    var isMCP: Bool { toolName?.hasPrefix("mcp_") == true || receiptID != nil }
 
     var durationText: String? {
         CommandTimingFormatter.elapsed(totalDurationSeconds ?? durationSeconds)
@@ -213,7 +243,13 @@ struct AIChatTranscriptPresentation {
             let names = ["system": "检查系统环境", "disk": "检查磁盘", "docker": "检查 Docker", "services": "检查服务", "sdkman": "检查 SDKMAN"]
             return AITranscriptCommandDescriptor(command: LocalShellCommandRunner.inspectionCommand(operation), purpose: names[operation] ?? "检查环境")
         case "run_saved_action": return AITranscriptCommandDescriptor(command: nil, purpose: "运行已保存操作")
-        default: return nil
+        default:
+            guard call.function.name.hasPrefix("mcp_") else { return nil }
+            let pretty = (try? JSONSerialization.data(
+                withJSONObject: arguments,
+                options: [.prettyPrinted, .sortedKeys]
+            )).map { String(decoding: $0, as: UTF8.self) }
+            return AITranscriptCommandDescriptor(command: pretty, purpose: "MCP 工具调用")
         }
     }
 }

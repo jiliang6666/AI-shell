@@ -46,12 +46,24 @@ struct TerminalSessionPolicyTests {
         var addressed = host
         addressed.address = "192.168.1.20"
 
+        var portChanged = host
+        portChanged.port = 2222
+
+        var jumpChanged = host
+        jumpChanged.jumpHost = "gateway"
+
+        var forwardChanged = host
+        forwardChanged.forwardRules = [SSHForwardRule(bindPort: 9000, destinationHost: "127.0.0.1", destinationPort: 80)]
+
         var authentication = host
         authentication.authentication = .privateKey
         authentication.privateKeyPath = "~/.ssh/id_ed25519"
 
         #expect(!TerminalSessionPolicy.connectionConfigurationChanged(from: host, to: renamed))
         #expect(TerminalSessionPolicy.connectionConfigurationChanged(from: host, to: addressed))
+        #expect(TerminalSessionPolicy.connectionConfigurationChanged(from: host, to: portChanged))
+        #expect(TerminalSessionPolicy.connectionConfigurationChanged(from: host, to: jumpChanged))
+        #expect(TerminalSessionPolicy.connectionConfigurationChanged(from: host, to: forwardChanged))
         #expect(TerminalSessionPolicy.connectionConfigurationChanged(from: host, to: authentication))
     }
 

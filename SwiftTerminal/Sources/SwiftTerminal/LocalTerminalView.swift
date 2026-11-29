@@ -8,7 +8,7 @@ import SwiftUI
 /// (trackpad, wheel, ⌥PageUp/⌥PageDown) is not affected.
 final class TerminalPaneView: LocalProcessTerminalView {
     let proofBox = TerminalProofBox()
-    let connectionGeneration = UUID()
+    private(set) var connectionGeneration = UUID()
     private var retainedProcessDelegate: TerminalProcessDelegateProxy?
     private var pendingLaunch: (() -> Void)?
     private var sshProgress: SSHConnectionProgress?
@@ -34,7 +34,17 @@ final class TerminalPaneView: LocalProcessTerminalView {
     private var sshDiagnosticEvents: FileHandle?
     #endif
 
-    func prepareSSH(_ host: SSHHost, environment: [String], onState: ((SSHConnectionState) -> Void)?, extraOptions: [String] = []) {
+    func useConnectionGeneration(_ generation: UUID) {
+        connectionGeneration = generation
+    }
+
+    func prepareSSH(
+        _ host: SSHHost,
+        environment: [String],
+        onState: ((SSHConnectionState) -> Void)?,
+        extraOptions: [String] = [],
+        resumableSessionName: String? = nil
+    ) {
         cleanupSSHRuntimeCredential()
         sshProgress = SSHConnectionProgress(generation: connectionGeneration, expectsReadyMarker: ["bash", "zsh"].contains(host.remoteShell))
         sshStateChanged = onState
@@ -68,9 +78,23 @@ final class TerminalPaneView: LocalProcessTerminalView {
             // Give the navigation and connection indicator a chance to render.
             await Task.yield()
             guard !Task.isCancelled else { return }
-            let plan = await Task.detached(priority: .userInitiated) {
-                SSHRemoteLaunch.plan(for: host, generation: generation, extraOptions: launchOptions)
-            }.value
+            let plan: SSHRemoteLaunch.Plan
+            do {
+                plan = try await Task.detached(priority: .userInitiated) {
+                    try SSHRemoteLaunch.plan(
+                    for: host,
+                    generation: generation,
+                    extraOptions: launchOptions,
+                    resumableSessionName: resumableSessionName
+                    )
+                }.value
+            } catch {
+                guard !Task.isCancelled, let self else { return }
+                self.sshProgress?.fail(.invalidConfiguration)
+                self.publishSSHState()
+                self.sshPreparation = nil
+                return
+            }
             guard !Task.isCancelled, let self, self.sshProgress?.state.canRetry == false else {
                 if let credential = plan.runtimeCredentialFile {
                     SSHHostStore.deleteRuntimePasswordFile(credential)
@@ -616,6 +640,8 @@ struct LocalTerminalView: NSViewRepresentable {
     var appearance = TerminalAppearance()
     var workingDirectory: String? = nil
     var preferredWorkingDirectory: String? = nil
+    var resumableSessionName: String? = nil
+    var stableConnectionGeneration: UUID? = nil
     /// Called once per created terminal view so the workspace can read the
     /// current selection from the visible session, together with the file the
     /// shell writes its exit status to.
@@ -626,6 +652,9 @@ struct LocalTerminalView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> LocalProcessTerminalView {
         let terminal = TerminalPaneView(frame: .zero)
+        if let stableConnectionGeneration {
+            terminal.useConnectionGeneration(stableConnectionGeneration)
+        }
         terminal.setAccessibilityElement(true)
         terminal.setAccessibilityRole(.textArea)
         terminal.setAccessibilityLabel("\(sshHost?.displayName ?? "本机")终端")
@@ -651,7 +680,12 @@ struct LocalTerminalView: NSViewRepresentable {
             if ["bash", "zsh"].contains(sshHost.remoteShell) {
                 proofSource = .title(generation: terminal.connectionGeneration)
             }
-            terminal.prepareSSH(sshHost, environment: environment, onState: onSSHState)
+            terminal.prepareSSH(
+                sshHost,
+                environment: environment,
+                onState: onSSHState,
+                resumableSessionName: resumableSessionName
+            )
         } else {
             let shell = Self.resolvedShell(appearance.shellPath)
             let isZsh = (shell as NSString).lastPathComponent == "zsh"
@@ -663,9 +697,19 @@ struct LocalTerminalView: NSViewRepresentable {
             let launchEnvironment = environment
             let startDirectory = Self.startDirectory(appearance: appearance, fallback: workingDirectory, preferred: preferredWorkingDirectory)
             terminal.startWhenSized { [weak terminal] in
-                terminal?.startProcess(executable: shell, args: ["-l"],
-                                       environment: launchEnvironment, execName: nil,
-                                       currentDirectory: startDirectory)
+                if let resumableSessionName {
+                    terminal?.startProcess(
+                        executable: "/bin/sh",
+                        args: ["-lc", Self.resumableLaunchCommand(shell: shell, sessionName: resumableSessionName)],
+                        environment: launchEnvironment,
+                        execName: nil,
+                        currentDirectory: startDirectory
+                    )
+                } else {
+                    terminal?.startProcess(executable: shell, args: ["-l"],
+                                           environment: launchEnvironment, execName: nil,
+                                           currentDirectory: startDirectory)
+                }
             }
         }
         registerView?(terminal, proofSource)
@@ -692,6 +736,16 @@ struct LocalTerminalView: NSViewRepresentable {
         let expanded = (path.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
         guard !expanded.isEmpty, FileManager.default.isExecutableFile(atPath: expanded) else { return "/bin/zsh" }
         return expanded
+    }
+
+    static func resumableLaunchCommand(shell: String, sessionName: String) -> String {
+        let quotedShell = singleQuoted(shell)
+        let quotedName = singleQuoted(sessionName)
+        return "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s \(quotedName) \(quotedShell) -l; else exec \(quotedShell) -l; fi"
+    }
+
+    private static func singleQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     static func startDirectory(appearance: TerminalAppearance, fallback: String?, preferred: String? = nil) -> String? {
@@ -887,14 +941,31 @@ enum SSHRemoteLaunch {
         let runtimeCredentialFile: URL?
     }
 
-    static func plan(for host: SSHHost, generation: UUID, extraOptions: [String] = []) -> Plan {
+    static func plan(
+        for host: SSHHost,
+        generation: UUID,
+        extraOptions: [String] = [],
+        resumableSessionName: String? = nil
+    ) throws -> Plan {
         var arguments = ["-tt", "-p", String(host.port), "-o", "ConnectTimeout=\(SSHConnectionPolicy.connectTimeout(address: host.address))", "-o", "ConnectionAttempts=1"]
         arguments += extraOptions
+        arguments += try host.proxyJumpArgumentsValidated()
+        // Keep idle tunnels alive through NAT and short server timeouts.
+        arguments += ["-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3"]
+        let forwards = host.enabledForwardRules
+        if !forwards.isEmpty {
+            // A failed forward must be visible instead of silently running a
+            // shell without the tunnel the user configured.
+            arguments += ["-o", "ExitOnForwardFailure=yes"]
+            for rule in forwards {
+                if let ruleArguments = rule.arguments { arguments += ruleArguments }
+            }
+        }
         var environment: [String] = []
         var runtimeCredentialFile: URL?
         if host.authentication == .password {
             arguments += ["-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "PubkeyAuthentication=no"]
-            if host.savePassword, !host.password.isEmpty,
+            if host.savePassword, SSHHostStore.canUseAutomaticAskpass(for: host),
                let askpass = try? SSHHostStore.runtimeAskpassConfiguration(for: host, generation: generation) {
                 environment.append(contentsOf: askpass.environment)
                 runtimeCredentialFile = askpass.credentialFile
@@ -906,7 +977,11 @@ enum SSHRemoteLaunch {
 
         switch host.remoteShell {
         case "bash", "zsh":
-            arguments.append(remoteCommand(shell: host.remoteShell, generation: generation))
+            arguments.append(remoteCommand(
+                shell: host.remoteShell,
+                generation: generation,
+                resumableSessionName: resumableSessionName
+            ))
             return Plan(arguments: arguments, environment: environment,
                 proofSource: .title(generation: generation), runtimeCredentialFile: runtimeCredentialFile)
         default:
@@ -919,7 +994,12 @@ enum SSHRemoteLaunch {
     }
 
     /// Internal so PTY tests can run the real remote command locally.
-    static func remoteCommand(shell: String, generation: UUID) -> String {
+    static func remoteCommand(
+        shell: String,
+        generation: UUID,
+        resumableSessionName: String? = nil,
+        zshPath: String = "/bin/zsh"
+    ) -> String {
         let generationID = generation.uuidString.lowercased()
         if shell == "zsh" {
             // zsh registers hooks through a temporary ZDOTDIR rc file.
@@ -941,7 +1021,14 @@ enum SSHRemoteLaunch {
             [[ -o interactive ]] && add-zsh-hook precmd __swiftterminal_precmd && add-zsh-hook preexec __swiftterminal_preexec
             """
             let encoded = Data(hooks.utf8).base64EncodedString()
-            return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)'; __d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; ZDOTDIR=\"$__d\" /bin/zsh -i; __st=$?; rm -rf \"$__d\"; exit $__st"
+            let quotedZshPath = singleQuoted(zshPath)
+            if let resumableSessionName {
+                let name = singleQuoted(resumableSessionName)
+                let bootstrap = "__d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; if ! printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; then rm -rf \"$__d\"; exit 127; fi; ZDOTDIR=\"$__d\" \(quotedZshPath) -i; __st=$?; rm -rf \"$__d\"; exit $__st"
+                let tmuxCommand = "/bin/sh -c \(singleQuoted(bootstrap))"
+                return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)'; if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s \(name) \(singleQuoted(tmuxCommand)); fi; __d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; if ! printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; then rm -rf \"$__d\"; exit 127; fi; ZDOTDIR=\"$__d\" \(quotedZshPath) -i; __st=$?; rm -rf \"$__d\"; exit $__st"
+            }
+            return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)'; __d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; if ! printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; then rm -rf \"$__d\"; exit 127; fi; ZDOTDIR=\"$__d\" \(quotedZshPath) -i; __st=$?; rm -rf \"$__d\"; exit $__st"
         }
         // bash needs no remote files at all: PROMPT_COMMAND is set inline,
         // removing every remote dependency (mktemp, base64, writable $HOME).
@@ -959,6 +1046,17 @@ enum SSHRemoteLaunch {
         printf '\033]0;__SWIFTTERMINAL_READY=%s\a' "$SWIFTTERMINAL_CONNECTION_GENERATION"
         """#
         let quotedPromptCommand = "'" + promptCommand.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)' PROMPT_COMMAND=\(quotedPromptCommand); exec /bin/bash -i"
+        let launch: String
+        if let resumableSessionName {
+            let name = singleQuoted(resumableSessionName)
+            launch = "if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s \(name) /bin/bash -i; else exec /bin/bash -i; fi"
+        } else {
+            launch = "exec /bin/bash -i"
+        }
+        return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)' PROMPT_COMMAND=\(quotedPromptCommand); \(launch)"
+    }
+
+    private static func singleQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }

@@ -43,6 +43,7 @@ enum AIToolAction: String, Codable, Sendable {
     case arbitraryShell = "arbitrary_shell"
     case savedShell = "saved_shell"
     case nativeMutation = "native_mutation"
+    case mcp
 }
 
 enum AIExecutionBackend: String, Codable, Sendable {
@@ -50,6 +51,7 @@ enum AIExecutionBackend: String, Codable, Sendable {
     case terminal
     case background
     case native
+    case mcp
 }
 
 enum AICompletionState: String, Codable, Sendable {

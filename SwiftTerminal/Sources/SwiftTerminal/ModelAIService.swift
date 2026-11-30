@@ -672,6 +672,15 @@ final class TerminalAIModel: ObservableObject {
     var contextSummaryForDisplay: String? { contextSummary }
     private var queuedToolCalls: [ChatToolCall] = []
     private var savedProfileAtTurnStart: ModelProfile?
+    private struct MCodeContinuation: Sendable {
+        let conversationID: UUID
+        let profileID: UUID
+        let model: String
+        let sessionID: String
+        let transcript: String
+        let connection: MCodeACPConnection
+    }
+    private var mcodeContinuation: MCodeContinuation?
     private var streamedMessageID: UUID?
     private var pendingStreamText = ""
     private var streamFlushTask: Task<Void, Never>?
@@ -700,6 +709,7 @@ final class TerminalAIModel: ObservableObject {
     private let sessionCoordinator: AISessionCoordinator
     private let modelProfileStore: ModelProfileStore
     private let httpTransport: any AIHTTPStreamTransport
+    private let mcodeConnection: MCodeACPConnection?
     private let retrySleeper: @Sendable (TimeInterval) async throws -> Void
     private let archiveLoader: @MainActor () -> [ConversationRecord]
     private let archiveWriter: @MainActor (ConversationRecord) -> Void
@@ -734,6 +744,7 @@ final class TerminalAIModel: ObservableObject {
         modelProfileStore: ModelProfileStore = .live,
         sessionCoordinator: AISessionCoordinator = .shared,
         httpTransport: any AIHTTPStreamTransport = URLSessionAIHTTPStreamTransport(),
+        mcodeConnection: MCodeACPConnection? = nil,
         retrySleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { delay in
             try await Task.sleep(for: .seconds(delay))
         },
@@ -747,6 +758,7 @@ final class TerminalAIModel: ObservableObject {
         self.sessionCoordinator = sessionCoordinator
         self.modelProfileStore = modelProfileStore
         self.httpTransport = httpTransport
+        self.mcodeConnection = mcodeConnection
         self.retrySleeper = retrySleeper
         self.archiveLoader = archiveLoader
         self.archiveWriter = archiveWriter
@@ -1139,6 +1151,21 @@ final class TerminalAIModel: ObservableObject {
     }
 
     func testConnection(_ candidate: ModelProfile) async -> String {
+        if candidate.channel == .mcode {
+            guard candidate.isConfigured else {
+                return "请先填写 MiniMax Code 模型名。"
+            }
+            do {
+                let model = try MCodeModel.normalized(candidate.model)
+                let connection = try await getMCodeConnection()
+                let sessionID = try await connection.openSession(model: model)
+                defer { Task { await connection.discard(sessionID: sessionID) } }
+                let result = try await connection.prompt(sessionID: sessionID, prompt: "请只回复 OK。", timeout: 90) { _ in }
+                return "MiniMax Code 连接成功（\(MCodeModel.displayName(result.actualModel ?? model))）。"
+            } catch {
+                return "连接失败：\(error.localizedDescription)"
+            }
+        }
         guard candidate.isConfigured, let url = endpointURL(from: candidate.baseURL) else {
             return "请先填写有效的 API 地址、模型名和 API Key。"
         }
@@ -1286,18 +1313,24 @@ final class TerminalAIModel: ObservableObject {
             workingDirectory: defaultWorkingDirectory,
             displayName: targetLabel
         )
-        guard let endpoint = endpointURL(from: requestProfile.baseURL),
-              let safeEndpoint = Self.persistenceSafeEndpoint(endpoint) else {
-            errorMessage = ModelAPIError.invalidURL.localizedDescription
-            return false
+        let safeEndpoint: URL
+        if requestProfile.channel == .mcode {
+            safeEndpoint = ModelProfile.mcodeEndpoint
+        } else {
+            guard let endpoint = endpointURL(from: requestProfile.baseURL),
+                  let persistedEndpoint = Self.persistenceSafeEndpoint(endpoint) else {
+                errorMessage = ModelAPIError.invalidURL.localizedDescription
+                return false
+            }
+            safeEndpoint = persistedEndpoint
         }
         let mapping = Self.usageMapping(for: requestProfile)
         let modelSnapshot = AIModelSnapshot(
             profileID: requestProfile.id,
             configurationRevision: 1,
             endpoint: safeEndpoint,
-            provider: mapping,
-            requestedModel: requestProfile.model,
+            provider: Self.providerName(for: requestProfile),
+            requestedModel: requestProfile.requestModel,
             contextWindow: effectiveContextConfiguration(for: requestProfile).contextWindowOverride,
             maxOutputTokens: nil,
             usageMapping: mapping,
@@ -1792,6 +1825,7 @@ final class TerminalAIModel: ObservableObject {
         turnID = UUID()
         tasks.forEach { $0.cancel() }
         for task in tasks { await task.value }
+        discardMCodeContinuation()
         requestTask = nil
         executionTask = nil
         archiveTask = nil
@@ -1940,6 +1974,7 @@ final class TerminalAIModel: ObservableObject {
             errorMessage = Self.readOnlySessionMessage
             return
         }
+        discardMCodeContinuation()
         messages.removeAll()
         archiveTask?.cancel()
         conversationID = UUID()
@@ -1978,6 +2013,7 @@ final class TerminalAIModel: ObservableObject {
     /// tasks are left untouched so switching history never cancels live work.
     func loadConversation(id: UUID) {
         guard !isDeletingTerminal, !isWorking, !isSavingPermission, !isWaitingForUser, conversationID != id else { return }
+        discardMCodeContinuation()
         archiveTask?.cancel()
         sessionLoadTask?.cancel()
         conversationID = id
@@ -2685,8 +2721,7 @@ final class TerminalAIModel: ObservableObject {
         onText: @escaping @MainActor @Sendable (String) -> Void
     ) async throws -> ChatMessage {
         let profile = frozenProfile ?? savedProfileAtTurnStart ?? self.profile
-        guard profile.isConfigured,
-              let url = endpointURL(from: profile.baseURL) else { throw ModelAPIError.invalidURL }
+        guard profile.isConfigured else { throw ModelAPIError.invalidURL }
         let requestID = UUID()
         var owner = suppliedOwner ?? AIRequestOwner(
             sessionID: conversationID,
@@ -2708,6 +2743,19 @@ final class TerminalAIModel: ObservableObject {
             compactionAttemptsByOperation[operationKey] = compactionAttempt + 1
         }
         owner.attemptIndex = attempt
+
+        if profile.channel == .mcode {
+            requestAttemptsByOwner[ownerID] = attempt + 1
+            return try await completeMCode(
+                messages: messages,
+                profile: profile,
+                owner: owner,
+                requestID: requestID,
+                maxTokens: maxTokens,
+                onText: onText
+            )
+        }
+        guard let url = endpointURL(from: profile.baseURL) else { throw ModelAPIError.invalidURL }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -2733,8 +2781,8 @@ final class TerminalAIModel: ObservableObject {
             profileID: profile.id,
             configurationRevision: 1,
             endpoint: Self.persistenceSafeEndpoint(url) ?? url,
-            provider: mapping,
-            requestedModel: profile.model,
+            provider: Self.providerName(for: profile),
+            requestedModel: profile.requestModel,
             contextWindow: effectiveContextConfiguration(for: profile).contextWindowOverride,
             maxOutputTokens: maxTokens.map(Int64.init),
             usageMapping: mapping,
@@ -3006,6 +3054,142 @@ final class TerminalAIModel: ObservableObject {
         }
     }
 
+    private func completeMCode(
+        messages: [ChatMessage],
+        profile: ModelProfile,
+        owner: AIRequestOwner,
+        requestID: UUID,
+        maxTokens: Int?,
+        onText: @escaping @MainActor @Sendable (String) -> Void
+    ) async throws -> ChatMessage {
+        let normalizedModel = try MCodeModel.normalized(profile.model)
+        let appSystemPrompts = Set([systemMessage.content, formattingMessage.content].compactMap { $0 })
+        let transcript = messages.filter {
+            $0.role != "system" || !appSystemPrompts.contains($0.content ?? "")
+        }
+        let encoder = Self.makeRequestEncoder()
+        let continuation: MCodeContinuation?
+        let prompt: String
+        if owner.isConversation, let previous = mcodeContinuation,
+           previous.conversationID == owner.sessionID, previous.profileID == profile.id,
+           previous.model == normalizedModel, let last = transcript.last, last.role == "user",
+           previous.transcript == AISessionIdentity.digest(try encoder.encode(transcript.dropLast())) {
+            continuation = previous
+            prompt = MCodePrompt.followUp(last.content ?? "")
+        } else {
+            continuation = nil
+            prompt = try MCodePrompt.make(messages: transcript, maxOutputTokens: maxTokens)
+        }
+        let requestBody = try JSONEncoder().encode(MCodeRequestBody(
+            model: normalizedModel,
+            prompt: prompt,
+            maxOutputTokens: maxTokens
+        ))
+        guard requestBody.count <= 4 * 1024 * 1024 else {
+            throw ModelAPIError.badResponse("模型请求超过 4 MiB 上限；未发送请求。")
+        }
+        let mapping = Self.usageMapping(for: profile)
+        let modelSnapshot = AIModelSnapshot(
+            profileID: profile.id,
+            configurationRevision: 1,
+            endpoint: ModelProfile.mcodeEndpoint,
+            provider: Self.providerName(for: profile),
+            requestedModel: normalizedModel,
+            contextWindow: effectiveContextConfiguration(for: profile).contextWindowOverride,
+            maxOutputTokens: maxTokens.map(Int64.init),
+            usageMapping: mapping,
+            streamUsageSupport: "unknown"
+        )
+        try await sessionCoordinator.startRequest(
+            requestID: requestID,
+            owner: owner,
+            model: modelSnapshot,
+            requestBody: requestBody
+        )
+        if owner.isConversation, let turnID = owner.turnID {
+            requestCountsByTurn[turnID, default: 0] += 1
+            requestModelCountsByTurn[turnID, default: [:]][profile.requestModel, default: 0] += 1
+        }
+
+        var uncommittedSession: (String, MCodeACPConnection)?
+        defer {
+            if let (id, connection) = uncommittedSession {
+                Task { await connection.discard(sessionID: id) }
+            }
+        }
+        do {
+            let connection: MCodeACPConnection
+            let sessionID: String
+            if let continuation {
+                connection = continuation.connection
+                sessionID = continuation.sessionID
+            } else {
+                connection = try await getMCodeConnection()
+                sessionID = try await connection.openSession(model: normalizedModel)
+                uncommittedSession = (sessionID, connection)
+            }
+            let result = try await connection.prompt(
+                sessionID: sessionID, prompt: prompt, timeout: 300, onText: onText
+            )
+            try Task.checkCancellation()
+            if let usage = result.usage {
+                await recordUsage(
+                    usage,
+                    owner: owner,
+                    requestID: requestID,
+                    profile: profile,
+                    providerResponseID: result.responseID,
+                    actualModel: result.actualModel ?? normalizedModel
+                )
+            }
+            var response = ChatMessage(role: "assistant", content: result.text, turnID: owner.turnID)
+            response.requestID = requestID
+            let transcriptDigest = owner.isConversation
+                ? AISessionIdentity.digest(try encoder.encode(transcript + [response]))
+                : nil
+            try await sessionCoordinator.finishRequest(
+                requestID: requestID,
+                owner: owner,
+                status: "completed"
+            )
+            if let transcriptDigest, !Task.isCancelled, owner.sessionID == conversationID {
+                if mcodeContinuation?.sessionID != sessionID { discardMCodeContinuation() }
+                mcodeContinuation = MCodeContinuation(
+                    conversationID: owner.sessionID, profileID: profile.id, model: normalizedModel,
+                    sessionID: sessionID,
+                    transcript: transcriptDigest,
+                    connection: connection
+                )
+                uncommittedSession = nil
+            }
+            return response
+        } catch {
+            if let continuation, mcodeContinuation?.sessionID == continuation.sessionID {
+                discardMCodeContinuation()
+            }
+            let status = Task.isCancelled ? "cancelled" : (error as? MCodeError == .timedOut ? "deadline_exceeded" : "invalid_response")
+            try? await sessionCoordinator.finishRequest(requestID: requestID, owner: owner, status: status)
+            throw error
+        }
+    }
+
+    private func discardMCodeContinuation() {
+        guard let previous = mcodeContinuation else { return }
+        mcodeContinuation = nil
+        Task { await previous.connection.discard(sessionID: previous.sessionID) }
+    }
+
+    private func getMCodeConnection() async throws -> MCodeACPConnection {
+        if let mcodeConnection { return mcodeConnection }
+        return try await MCodeConversationRuntime.shared.get()
+    }
+
+    deinit {
+        if let previous = mcodeContinuation {
+            Task { await previous.connection.discard(sessionID: previous.sessionID) }
+        }
+    }
+
     private static func retryDelay(from response: AIHTTPStreamResponse) -> TimeInterval {
         guard let value = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines) else { return 1 }
         if let seconds = TimeInterval(value), seconds >= 0 { return seconds }
@@ -3030,8 +3214,8 @@ final class TerminalAIModel: ObservableObject {
             requestID: requestID,
             providerResponseID: providerResponseID,
             actualModel: actualModel,
-            provider: mapping,
-            requestedModel: profile.model,
+            provider: Self.providerName(for: profile),
+            requestedModel: profile.requestModel,
             profileID: profile.id,
             usageMapping: mapping
         )
@@ -3352,7 +3536,12 @@ final class TerminalAIModel: ObservableObject {
     }
 
     private static func usageMapping(for profile: ModelProfile) -> String {
-        profile.baseURL.lowercased().contains("deepseek") ? "deepseek_chat" : "openai_compatible"
+        if profile.channel == .mcode { return "openai_compatible" }
+        return profile.baseURL.lowercased().contains("deepseek") ? "deepseek_chat" : "openai_compatible"
+    }
+
+    private static func providerName(for profile: ModelProfile) -> String {
+        profile.channel == .mcode ? "minimax_code" : usageMapping(for: profile)
     }
 
     /// Encodes request bodies with a stable key order.

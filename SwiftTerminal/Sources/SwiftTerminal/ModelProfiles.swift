@@ -1,6 +1,29 @@
 import Foundation
 import CSQLite
 
+enum ModelChannel: String, Codable, CaseIterable, Identifiable, Sendable {
+    case openAICompatible = "openai_compatible"
+    case mcode
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .openAICompatible: "OpenAI 兼容"
+        case .mcode: "MiniMax Code 账号（MCode）"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .openAICompatible:
+            "通过 HTTP 调用 Chat Completions 或兼容接口，支持流式回复和栈桥的终端工具。"
+        case .mcode:
+            "调用本机 MiniMax Code 命令行工具，使用已有 MCode 登录；可调用 mcode 自带的本机工具，不接入栈桥的终端工具与权限卡。"
+        }
+    }
+}
+
 struct ModelProfile: Codable, Equatable, Identifiable {
     var id = UUID()
     var name = "默认模型"
@@ -8,22 +31,49 @@ struct ModelProfile: Codable, Equatable, Identifiable {
     var model = ""
     var apiKey = ""
     var contextWindow: Int64?
+    var channel: ModelChannel = .openAICompatible
+
+    static let mcodeDefaultModel = MCodeModel.defaultModel
+    static let mcodeEndpoint = URL(string: "mcode://minimax")!
 
     var isConfigured: Bool {
-        !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-        !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        switch channel {
+        case .openAICompatible:
+            !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+            !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .mcode:
+            !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
-    enum CodingKeys: String, CodingKey { case id, name, baseURL, model, apiKey, contextWindow }
+    /// The model identifier actually sent to the channel.
+    var requestModel: String {
+        switch channel {
+        case .openAICompatible: model
+        case .mcode: (try? MCodeModel.normalized(model)) ?? model
+        }
+    }
 
-    init(id: UUID = UUID(), name: String = "默认模型", baseURL: String = "https://api.openai.com/v1", model: String = "", apiKey: String = "", contextWindow: Int64? = nil) {
+    var summaryText: String {
+        switch channel {
+        case .openAICompatible:
+            model.isEmpty ? baseURL : "\(model) · \(baseURL)"
+        case .mcode:
+            model.isEmpty ? "MiniMax Code 账号 · 本机 mcode" : "\(MCodeModel.displayName(model)) · 本机 MiniMax Code"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey { case id, name, baseURL, model, apiKey, contextWindow, channel }
+
+    init(id: UUID = UUID(), name: String = "默认模型", baseURL: String = "https://api.openai.com/v1", model: String = "", apiKey: String = "", contextWindow: Int64? = nil, channel: ModelChannel = .openAICompatible) {
         self.id = id
         self.name = name
         self.baseURL = baseURL
         self.model = model
         self.apiKey = apiKey
         self.contextWindow = contextWindow
+        self.channel = channel
     }
 
     init(from decoder: Decoder) throws {
@@ -34,6 +84,7 @@ struct ModelProfile: Codable, Equatable, Identifiable {
         model = try values.decodeIfPresent(String.self, forKey: .model) ?? ""
         apiKey = try values.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
         contextWindow = try values.decodeIfPresent(Int64.self, forKey: .contextWindow)
+        channel = try values.decodeIfPresent(ModelChannel.self, forKey: .channel) ?? .openAICompatible
     }
 }
 
@@ -154,9 +205,9 @@ struct ModelProfileStore {
         case 0:
             try database.execute("BEGIN IMMEDIATE TRANSACTION;")
             do {
-                try database.execute("CREATE TABLE model_profiles (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, api_key TEXT NOT NULL, context_window INTEGER);")
+                try database.execute("CREATE TABLE model_profiles (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, api_key TEXT NOT NULL, context_window INTEGER, channel TEXT NOT NULL DEFAULT 'openai_compatible');")
                 try database.execute("CREATE TABLE model_library_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);")
-                try database.execute("PRAGMA user_version = 2;")
+                try database.execute("PRAGMA user_version = 3;")
                 try database.execute("COMMIT;")
             } catch {
                 try? database.execute("ROLLBACK;")
@@ -166,13 +217,24 @@ struct ModelProfileStore {
             try database.execute("BEGIN IMMEDIATE TRANSACTION;")
             do {
                 try database.execute("ALTER TABLE model_profiles ADD COLUMN context_window INTEGER;")
-                try database.execute("PRAGMA user_version = 2;")
+                try database.execute("ALTER TABLE model_profiles ADD COLUMN channel TEXT NOT NULL DEFAULT 'openai_compatible';")
+                try database.execute("PRAGMA user_version = 3;")
                 try database.execute("COMMIT;")
             } catch {
                 try? database.execute("ROLLBACK;")
                 throw error
             }
         case 2:
+            try database.execute("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                try database.execute("ALTER TABLE model_profiles ADD COLUMN channel TEXT NOT NULL DEFAULT 'openai_compatible';")
+                try database.execute("PRAGMA user_version = 3;")
+                try database.execute("COMMIT;")
+            } catch {
+                try? database.execute("ROLLBACK;")
+                throw error
+            }
+        case 3:
             break
         case let version:
             throw ModelProfileStoreError.unsupportedSchemaVersion(version)
@@ -181,7 +243,7 @@ struct ModelProfileStore {
     }
 
     private func readProfiles(from database: SQLiteConnection) throws -> [ModelProfile] {
-        let statement = try database.prepare("SELECT id, name, base_url, model, api_key, context_window FROM model_profiles ORDER BY rowid;")
+        let statement = try database.prepare("SELECT id, name, base_url, model, api_key, context_window, channel FROM model_profiles ORDER BY rowid;")
         var profiles: [ModelProfile] = []
         while try statement.stepRow() {
             guard let id = UUID(uuidString: statement.text(at: 0)) else {
@@ -193,7 +255,8 @@ struct ModelProfileStore {
                 baseURL: statement.text(at: 2),
                 model: statement.text(at: 3),
                 apiKey: statement.text(at: 4),
-                contextWindow: statement.optionalInt64(at: 5)
+                contextWindow: statement.optionalInt64(at: 5),
+                channel: ModelChannel(rawValue: statement.text(at: 6)) ?? .openAICompatible
             ))
         }
         return profiles
@@ -210,7 +273,7 @@ struct ModelProfileStore {
         try database.execute("BEGIN IMMEDIATE TRANSACTION;")
         do {
             try database.execute("DELETE FROM model_profiles;")
-            let insert = try database.prepare("INSERT INTO model_profiles (id, name, base_url, model, api_key, context_window) VALUES (?, ?, ?, ?, ?, ?);")
+            let insert = try database.prepare("INSERT INTO model_profiles (id, name, base_url, model, api_key, context_window, channel) VALUES (?, ?, ?, ?, ?, ?, ?);")
             for profile in profiles {
                 try insert.bind(profile.id.uuidString, at: 1)
                 try insert.bind(profile.name, at: 2)
@@ -218,6 +281,7 @@ struct ModelProfileStore {
                 try insert.bind(profile.model, at: 4)
                 try insert.bind(profile.apiKey, at: 5)
                 try insert.bind(profile.contextWindow, at: 6)
+                try insert.bind(profile.channel.rawValue, at: 7)
                 try insert.stepDone()
                 try insert.reset()
             }

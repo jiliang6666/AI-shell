@@ -42,7 +42,7 @@ It adheres to macOS Human Interface Guidelines, avoids unnecessary UI friction, 
 - **Appearance & Preferences**: Configurable font size, cursor styles (block, underline, bar, program-driven), scrollback buffer limit, and curated color palettes (Follow System, Nord, Dracula, Solarized Dark).
 
 ### 2. Guarded AI Operations & Command Driver
-- **Open Model Compatibility**: Works with standard Chat Completions APIs (OpenAI, DeepSeek, local Ollama / vLLM, self-hosted endpoints). Supports Server-Sent Events (SSE) streaming, real-time Markdown formatting, and collapsible code blocks.
+- **Open Model Compatibility**: Supports Chat Completions APIs (OpenAI, DeepSeek, local Ollama / vLLM, and self-hosted endpoints) and local MiniMax Code accounts. MCode streams text through a long-lived `mcode acp` process, can use mcode's built-in local tools, and reuses the MiniMax session within each conversation. The AI panel renders streaming Markdown and code blocks.
 - **Terminal & File Context Quoting**: Use the "Quote Selection" toolbar action to attach active terminal outputs or file snippets directly into prompt turns with target identity badges.
 - **Three-Tier Permission Policy (Local / SSH Scopes)**:
   - **Read Only**: Allows metadata queries and read-only inspection probes only.

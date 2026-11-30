@@ -231,7 +231,7 @@ struct SettingsView: View {
                                             .background(Color.accentColor.opacity(0.15), in: Capsule())
                                     }
                                 }
-                                Text(profile.model.isEmpty ? profile.baseURL : "\(profile.model) · \(profile.baseURL)")
+                                Text(profile.summaryText)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -279,7 +279,7 @@ struct SettingsView: View {
                 }
             }
             Section {
-                Text("模型名称、API 地址、模型名和 API Key 保存在当前用户的本机 SQLite 数据库中。可先保存配置，稍后补齐模型名和 API Key；未完成的配置不能用于对话。")
+                Text("模型名称、接入方式、API 地址、模型名和 API Key 保存在当前用户的本机 SQLite 数据库中。可先保存配置，稍后补齐模型名和 API Key；未完成的配置不能用于对话。MiniMax Code 渠道只需要模型名，登录状态由本机 mcode 管理。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("API Key 不会包含在应用安装包中。")
@@ -434,6 +434,9 @@ private struct ModelProfileEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var profile: ModelProfile
     @State private var contextCapacityText: String
+    @State private var mcodeRegion = MCodeAccountSetup.Region.china
+    @State private var mcodeSetupMessage: String?
+    @State private var isOpeningMCodeSetup = false
     @State private var error: String?
     let onSave: (ModelProfile) -> String?
 
@@ -449,11 +452,41 @@ private struct ModelProfileEditorSheet: View {
                 .font(.title3.weight(.semibold))
             Form {
                 TextField("配置名称", text: $profile.name, prompt: Text("例如 DeepSeek"))
-                TextField("API 地址", text: $profile.baseURL, prompt: Text("https://api.example.com/v1"))
-                TextField("模型名", text: $profile.model, prompt: Text("例如 deepseek-chat"))
+                Picker("接入方式", selection: $profile.channel) {
+                    ForEach(ModelChannel.allCases) { channel in
+                        Text(channel.title).tag(channel)
+                    }
+                }
+                Text(profile.channel.summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if profile.channel == .mcode {
+                    Picker("账号地区", selection: $mcodeRegion) {
+                        ForEach(MCodeAccountSetup.Region.allCases) { region in
+                            Text(region.title).tag(region)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Button("安装或登录 MiniMax Code") { openMCodeSetup() }
+                            .disabled(isOpeningMCodeSetup)
+                        if isOpeningMCodeSetup { ProgressView().controlSize(.small) }
+                    }
+                    Text(mcodeSetupMessage ?? "首次使用会打开终端，安装官方命令行工具并在浏览器授权。已有登录可以直接保存并测试连接。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    TextField("API 地址", text: $profile.baseURL, prompt: Text("https://api.example.com/v1"))
+                }
+                TextField(
+                    "模型名",
+                    text: $profile.model,
+                    prompt: Text(profile.channel == .mcode ? "例如 MiniMax-M3.1-Flash" : "例如 deepseek-chat")
+                )
                 TextField("上下文容量", text: $contextCapacityText, prompt: Text("例如 1m、256k；留空表示未知"))
                     .accessibilityLabel("模型上下文容量")
-                SecureField("API Key", text: $profile.apiKey, prompt: Text("稍后也可以填写"))
+                if profile.channel == .openAICompatible {
+                    SecureField("API Key", text: $profile.apiKey, prompt: Text("稍后也可以填写"))
+                }
             }
             if let error {
                 Text(error).font(.caption).foregroundStyle(.red)
@@ -466,19 +499,34 @@ private struct ModelProfileEditorSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 500, height: 370)
+        .frame(width: 500, height: 470)
+        .onChange(of: profile.channel) { _, channel in
+            if channel == .mcode, profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                profile.model = ModelProfile.mcodeDefaultModel
+            }
+        }
     }
 
     private func save() {
         profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        profile.baseURL = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !profile.name.isEmpty else { error = "请填写配置名称。"; return }
-        guard let components = URLComponents(string: profile.baseURL),
-              ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
-              !(components.host ?? "").isEmpty else {
-            error = "请输入有效的 HTTP 或 HTTPS API 地址。"
-            return
+        switch profile.channel {
+        case .openAICompatible:
+            profile.baseURL = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let components = URLComponents(string: profile.baseURL),
+                  ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+                  !(components.host ?? "").isEmpty else {
+                error = "请输入有效的 HTTP 或 HTTPS API 地址。"
+                return
+            }
+        case .mcode:
+            do {
+                profile.model = try MCodeModel.normalized(profile.model)
+            } catch {
+                self.error = error.localizedDescription
+                return
+            }
         }
         do {
             profile.contextWindow = try ModelContextCapacity.parse(contextCapacityText)
@@ -490,6 +538,19 @@ private struct ModelProfileEditorSheet: View {
             error = saveError
         } else {
             dismiss()
+        }
+    }
+
+    private func openMCodeSetup() {
+        isOpeningMCodeSetup = true
+        Task { @MainActor in
+            defer { isOpeningMCodeSetup = false }
+            do {
+                try await MCodeAccountSetup.open(region: mcodeRegion)
+                mcodeSetupMessage = "已打开终端。首次安装完成后会打开浏览器；授权成功后返回这里保存并测试连接。"
+            } catch {
+                mcodeSetupMessage = error.localizedDescription
+            }
         }
     }
 }

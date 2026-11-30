@@ -44,7 +44,7 @@
 - **快捷命令**：设置右侧的“快捷命令”下拉菜单可保存并直接选择执行常用命令，通过“管理快捷命令”进行搜索、编辑和删除；命令在当前终端运行，保留当前目录与 Shell 环境，支持多行命令和手动交互输入。
 
 ### 2. 安全受控的 AI 运维与命令执行
-- **兼容开放的模型生态**：适配标准 Chat Completions API 协议（支持 DeepSeek、OpenAI、自建 Ollama / vLLM 等），支持 SSE 流式返回、实时 Markdown 解析排版与代码块高亮。
+- **兼容开放的模型生态**：适配标准 Chat Completions API（支持 DeepSeek、OpenAI、自建 Ollama / vLLM 等）及本机 MiniMax Code 账号（MCode）。MCode 通过长驻 `mcode acp` 进程流式返回文字，并可调用 mcode 自带的本机工具，同一对话复用 MiniMax 会话。AI 面板实时渲染 Markdown 与代码块。
 - **终端与文件上下文感知**：工具栏提供“引用到 AI”，选中的终端命令输出或文件片段可带目标来源标签快速注入对话提示词。
 - **三档全局权限记忆（本机 / SSH 独立）**：
   - **仅查看（Read Only）**：仅允许读取元数据及白名单安全探针。

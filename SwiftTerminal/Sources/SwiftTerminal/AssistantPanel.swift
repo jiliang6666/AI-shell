@@ -718,6 +718,9 @@ private struct ModelSettingsSheet: View {
     @State private var testingConnection = false
     @State private var saving = false
     @State private var connectionResult: String?
+    @State private var mcodeRegion = MCodeAccountSetup.Region.china
+    @State private var mcodeSetupMessage: String?
+    @State private var isOpeningMCodeSetup = false
 
     init(model: TerminalAIModel) {
         self.model = model
@@ -729,7 +732,7 @@ private struct ModelSettingsSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("模型 API")
                 .font(.system(size: 17, weight: .semibold))
-            Text("支持 OpenAI Chat Completions 及兼容接口。可填服务根地址或完整的 `/chat/completions` 地址；需要 `/v1` 的服务请把 `/v1` 写入 Base URL。")
+            Text("支持 OpenAI Chat Completions、兼容接口和本机 MiniMax Code 账号。HTTP 渠道可填服务根地址或完整的 `/chat/completions` 地址；MCode 渠道可调用 mcode 自带的本机工具，不接入栈桥的终端工具与权限卡。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
@@ -758,12 +761,45 @@ private struct ModelSettingsSheet: View {
                 LabeledContent("配置名称") {
                     TextField("例如 DeepSeek", text: $profile.name).textFieldStyle(.roundedBorder)
                 }
-                LabeledContent("Base URL") {
-                    TextField("https://api.example.com/v1", text: $profile.baseURL)
-                        .textFieldStyle(.roundedBorder)
+                LabeledContent("接入方式") {
+                    Picker("接入方式", selection: $profile.channel) {
+                        ForEach(ModelChannel.allCases) { channel in
+                            Text(channel.title).tag(channel)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                Text(profile.channel.summary)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                if profile.channel == .mcode {
+                    LabeledContent("账号地区") {
+                        Picker("账号地区", selection: $mcodeRegion) {
+                            ForEach(MCodeAccountSetup.Region.allCases) { region in
+                                Text(region.title).tag(region)
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    HStack(spacing: 8) {
+                        Button("安装或登录 MiniMax Code") { openMCodeSetup() }
+                            .disabled(isOpeningMCodeSetup)
+                        if isOpeningMCodeSetup { ProgressView().controlSize(.small) }
+                    }
+                    Text(mcodeSetupMessage ?? "首次使用会打开终端，安装官方命令行工具并在浏览器授权。已有登录可以直接保存并测试连接。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("Base URL") {
+                        TextField("https://api.example.com/v1", text: $profile.baseURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
                 LabeledContent("模型名") {
-                    TextField("model-id", text: $profile.model)
+                    TextField(
+                        profile.channel == .mcode ? "MiniMax-M3.1-Flash" : "model-id",
+                        text: $profile.model
+                    )
                         .textFieldStyle(.roundedBorder)
                 }
                 LabeledContent("上下文容量") {
@@ -774,9 +810,11 @@ private struct ModelSettingsSheet: View {
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("模型上下文容量")
                 }
-                LabeledContent("API Key") {
-                    SecureField("sk-…", text: $profile.apiKey)
-                        .textFieldStyle(.roundedBorder)
+                if profile.channel == .openAICompatible {
+                    LabeledContent("API Key") {
+                        SecureField("sk-…", text: $profile.apiKey)
+                            .textFieldStyle(.roundedBorder)
+                    }
                 }
             }
 
@@ -815,9 +853,15 @@ private struct ModelSettingsSheet: View {
                         defer { saving = false }
                         do {
                             guard profiles.contains(where: { $0.id == profile.id }) else { throw ModelSettingsError.missingProfile }
-                            guard !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                                  !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            guard !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                                 throw ModelSettingsError.missingNameOrAddress
+                            }
+                            if profile.channel == .openAICompatible {
+                                guard !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                                    throw ModelSettingsError.missingNameOrAddress
+                                }
+                            } else {
+                                profile.model = try MCodeModel.normalized(profile.model)
                             }
                             let updated = try profiles.map { value -> ModelProfile in
                                 var candidate = value.id == profile.id ? profile : value
@@ -843,11 +887,16 @@ private struct ModelSettingsSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(saving || profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(saving || !canSave)
             }
         }
         .padding(20)
         .frame(width: 520)
+        .onChange(of: profile.channel) { _, channel in
+            if channel == .mcode, profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                profile.model = ModelProfile.mcodeDefaultModel
+            }
+        }
         .confirmationDialog("删除这套模型配置？", isPresented: $pendingProfileDelete, titleVisibility: .visible) {
             Button("删除配置", role: .destructive) {
                 guard profiles.count > 1 else { return }
@@ -859,6 +908,30 @@ private struct ModelSettingsSheet: View {
             Text("配置会在你保存设置后从本机移除。")
         }
     }
+
+    private var canSave: Bool {
+        let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return false }
+        switch profile.channel {
+        case .openAICompatible:
+            return !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .mcode:
+            return !profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private func openMCodeSetup() {
+        isOpeningMCodeSetup = true
+        Task { @MainActor in
+            defer { isOpeningMCodeSetup = false }
+            do {
+                try await MCodeAccountSetup.open(region: mcodeRegion)
+                mcodeSetupMessage = "已打开终端。首次安装完成后会打开浏览器；授权成功后返回这里保存并测试连接。"
+            } catch {
+                mcodeSetupMessage = error.localizedDescription
+            }
+        }
+    }
 }
 
 private enum ModelSettingsError: LocalizedError {
@@ -867,7 +940,7 @@ private enum ModelSettingsError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingProfile: "模型配置已移除，请选择或新建配置。"
-        case .missingNameOrAddress: "请填写模型名称和 API 地址。"
+        case .missingNameOrAddress: "请填写模型配置名称和 API 地址；MCode 渠道请填写模型名。"
         }
     }
 }

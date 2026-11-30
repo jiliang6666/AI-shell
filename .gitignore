@@ -14,6 +14,7 @@
 # Local tooling and machine-specific operations
 /.codegraph/
 /.code-review-graph/
+/.loop-review/
 /.codex/
 /.skill-build/
 /AGENTS.md

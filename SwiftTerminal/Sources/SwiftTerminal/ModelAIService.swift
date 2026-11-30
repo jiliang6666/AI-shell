@@ -692,6 +692,7 @@ final class TerminalAIModel: ObservableObject {
     private var permissionSubscription: AnyCancellable?
     private var permissionPersistenceFailed = false
     private var sessionStoreReady = false
+    private static let readOnlySessionMessage = "AI 会话数据库正由另一个进程使用；当前只能查看历史记录。请退出正在运行的另一个栈桥实例并重启本应用后继续对话。"
     private(set) var isDeletingTerminal = false
     /// Diagnostics for the most recent refused terminal delivery, shown with
     /// the "command not confirmed" tool message.
@@ -794,12 +795,14 @@ final class TerminalAIModel: ObservableObject {
             let session: AISessionSnapshot?
             if let existing {
                 session = existing
+            } else if coordinator.isReadOnly {
+                session = nil
             } else {
                 session = await coordinator.ensureSession(id: conversationID, target: targetSnapshot, profileID: profile.id)
             }
             guard !Task.isCancelled, !isDeletingTerminal else { return }
             if let session {
-                sessionStoreReady = true
+                sessionStoreReady = !coordinator.isReadOnly
                 conversationID = session.id
                 messages = session.messages
                 applyPermissionPreference(coordinator.permissionPreferences[permissionScope] ?? AIPermissionPreference())
@@ -814,9 +817,14 @@ final class TerminalAIModel: ObservableObject {
                         errorMessage = "这条会话使用的模型配置已删除；重新选择模型后才能继续。"
                     }
                 }
+                if coordinator.isReadOnly {
+                    errorMessage = Self.readOnlySessionMessage
+                }
                 await restoreUsage(for: Set(session.messages.compactMap(\.turnID)), coordinator: coordinator)
             } else {
-                errorMessage = "无法准备 AI 会话存储；请检查本机存储后重试。"
+                errorMessage = coordinator.isReadOnly
+                    ? Self.readOnlySessionMessage
+                    : "无法准备 AI 会话存储；请检查本机存储后重试。"
             }
         }
     }
@@ -1257,7 +1265,9 @@ final class TerminalAIModel: ObservableObject {
             return false
         }
         guard sessionStoreReady else {
-            errorMessage = errorMessage ?? "AI 会话尚未准备好，无法安全保存本轮消息。"
+            errorMessage = sessionCoordinator.isReadOnly
+                ? Self.readOnlySessionMessage
+                : (errorMessage ?? "AI 会话尚未准备好，无法安全保存本轮消息。")
             return false
         }
         guard profile.isConfigured else {
@@ -1926,6 +1936,10 @@ final class TerminalAIModel: ObservableObject {
 
     func clearConversation() {
         guard !isDeletingTerminal, !isWorking, !isSavingPermission, !isWaitingForUser else { return }
+        guard !sessionCoordinator.isReadOnly else {
+            errorMessage = Self.readOnlySessionMessage
+            return
+        }
         messages.removeAll()
         archiveTask?.cancel()
         conversationID = UUID()
@@ -1943,6 +1957,10 @@ final class TerminalAIModel: ObservableObject {
             await coordinator.bootstrap()
             guard coordinator.bootstrapErrorMessage == nil else {
                 errorMessage = "会话存储初始化失败；新对话尚未创建。"
+                return
+            }
+            guard !coordinator.isReadOnly else {
+                errorMessage = Self.readOnlySessionMessage
                 return
             }
             let targetSnapshot = AITargetSnapshot(
@@ -1983,7 +2001,7 @@ final class TerminalAIModel: ObservableObject {
                 if conversationID == id { errorMessage = "这条会话不属于当前终端。" }
                 return
             }
-            sessionStoreReady = true
+            sessionStoreReady = !coordinator.isReadOnly
             messages = snapshot.messages
             if let profileID = snapshot.modelProfileID {
                 if let restoredProfile = profiles.first(where: { $0.id == profileID }) {
@@ -1999,6 +2017,9 @@ final class TerminalAIModel: ObservableObject {
             contextConfiguration = snapshot.configuration
             contextSummary = snapshot.contextSummary
             summarizedMessageIDs = snapshot.summarizedMessageIDs
+            if coordinator.isReadOnly {
+                errorMessage = Self.readOnlySessionMessage
+            }
             await restoreUsage(for: Set(snapshot.messages.compactMap(\.turnID)), coordinator: coordinator)
         }
     }

@@ -21,6 +21,7 @@ final class AISessionCoordinator: ObservableObject {
     @Published private(set) var records: [ConversationRecord] = []
     @Published private(set) var didBootstrap = false
     @Published private(set) var bootstrapErrorMessage: String?
+    @Published private(set) var isReadOnly = false
     @Published private(set) var permissionPreferences: [AIPermissionScope: AIPermissionPreference] = [:]
     private var bootstrapTask: Task<Void, Never>?
 
@@ -41,23 +42,30 @@ final class AISessionCoordinator: ObservableObject {
     private func performBootstrap() async {
         bootstrapErrorMessage = nil
         do {
-            try await store.resumeTerminalCleanup()
-            try resumeExecutionHistory()
-            if FileManager.default.fileExists(atPath: archiveFile.path) {
-                _ = try await store.migrateLegacyArchive(sourceURL: archiveFile)
+            isReadOnly = try await store.accessMode()
+            if !isReadOnly {
+                try await store.resumeTerminalCleanup()
+                try resumeExecutionHistory()
+                if FileManager.default.fileExists(atPath: archiveFile.path) {
+                    _ = try await store.migrateLegacyArchive(sourceURL: archiveFile)
+                }
             }
             let preferences = try await store.permissionPreferences()
             permissionPreferences = preferences.mapValues { AIPermissionPreference(mode: $0) }
-            try await store.deleteUnassignedHistory()
+            if !isReadOnly {
+                try await store.deleteUnassignedHistory()
+            }
         } catch {
             bootstrapErrorMessage = error.localizedDescription
             NSLog("SwiftTerminal: AI session bootstrap failed: %@ \(String(describing: error))")
         }
-        do {
-            _ = try await store.recoverInterruptedSessions()
-        } catch {
-            bootstrapErrorMessage = bootstrapErrorMessage ?? error.localizedDescription
-            NSLog("SwiftTerminal: AI session recovery failed: %@ \(String(describing: error))")
+        if !isReadOnly {
+            do {
+                _ = try await store.recoverInterruptedSessions()
+            } catch {
+                bootstrapErrorMessage = bootstrapErrorMessage ?? error.localizedDescription
+                NSLog("SwiftTerminal: AI session recovery failed: %@ \(String(describing: error))")
+            }
         }
         await refresh()
         didBootstrap = true

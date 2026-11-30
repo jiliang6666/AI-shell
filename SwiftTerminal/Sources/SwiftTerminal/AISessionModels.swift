@@ -426,6 +426,7 @@ enum AISessionStoreError: Equatable, Error, LocalizedError, Sendable {
     case invalidArguments
     case sessionMissing
     case staleRevision
+    case storeInUse
     case persistenceFailed(String)
     case migrationFailed(String)
     case legacySourceChanged
@@ -437,6 +438,7 @@ enum AISessionStoreError: Equatable, Error, LocalizedError, Sendable {
         case .invalidArguments: "AI 会话参数无效。"
         case .sessionMissing: "AI 会话不存在。"
         case .staleRevision: "AI 会话已被其他操作更新。"
+        case .storeInUse: "AI 会话数据库已由另一个进程使用。"
         case .persistenceFailed(let detail): "AI 会话保存失败：\(detail)"
         case .migrationFailed(let detail): "旧 AI 会话迁移失败：\(detail)"
         case .legacySourceChanged: "旧 AI 会话源文件在迁移后发生了变化。"

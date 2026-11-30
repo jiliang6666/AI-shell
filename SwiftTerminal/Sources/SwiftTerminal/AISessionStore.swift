@@ -10,13 +10,17 @@ private struct AIDatabaseError: Error {
 
 private final class AIDatabase {
     private var handle: OpaquePointer?
+    let isReadOnly: Bool
 
-    init(url: URL) throws {
+    init(url: URL, readOnly: Bool = false) throws {
         var pointer: OpaquePointer?
+        let flags = readOnly
+            ? SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+            : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         let status = sqlite3_open_v2(
             url.path,
             &pointer,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
+            flags,
             nil
         )
         guard status == SQLITE_OK, let opened = pointer else {
@@ -25,6 +29,7 @@ private final class AIDatabase {
             throw AIDatabaseError(code: status, message: message)
         }
         handle = opened
+        isReadOnly = readOnly
         sqlite3_busy_timeout(handle, 5_000)
     }
 
@@ -33,6 +38,7 @@ private final class AIDatabase {
     }
 
     func execute(_ sql: String) throws {
+        guard !isReadOnly else { throw AISessionStoreError.storeInUse }
         guard let handle else { throw AIDatabaseError(code: SQLITE_MISUSE, message: "数据库已关闭") }
         var error: UnsafeMutablePointer<CChar>?
         let status = sqlite3_exec(handle, sql, nil, nil, &error)
@@ -50,6 +56,10 @@ private final class AIDatabase {
         guard status == SQLITE_OK, let prepared = statement else {
             sqlite3_finalize(statement)
             throw AIDatabaseError(code: status, message: String(cString: sqlite3_errmsg(handle)))
+        }
+        if isReadOnly, sqlite3_stmt_readonly(prepared) == 0 {
+            sqlite3_finalize(prepared)
+            throw AISessionStoreError.storeInUse
         }
         return AIStatement(statement: prepared, database: self)
     }
@@ -153,6 +163,7 @@ actor AISessionStore {
     private let databaseFile: URL
     private let executionHistoryTombstonesURL: URL?
     private var database: AIDatabase?
+    private(set) var isReadOnly = false
     private var lockFileDescriptor: Int32?
     private let jsonEncoder: JSONEncoder
     private let jsonDecoder: JSONDecoder
@@ -188,7 +199,11 @@ actor AISessionStore {
             guard directory.standardizedFileURL.path == directory.resolvingSymlinksInPath().standardizedFileURL.path else {
                 throw AISessionStoreError.persistenceFailed("数据库目录路径包含符号链接。")
             }
-            try acquireProcessLock(in: directory)
+            do {
+                try acquireProcessLock(in: directory)
+            } catch AISessionStoreError.storeInUse {
+                return try openReadOnly()
+            }
             if FileManager.default.fileExists(atPath: databaseFile.path) {
                 let attributes = try FileManager.default.attributesOfItem(atPath: databaseFile.path)
                 if let type = attributes[.type] as? FileAttributeType, type == .typeSymbolicLink {
@@ -204,6 +219,7 @@ actor AISessionStore {
             try createSchema(in: database)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databaseFile.path)
             self.database = database
+            isReadOnly = false
             return database
         } catch let error as AISessionStoreError {
             releaseProcessLock()
@@ -212,6 +228,27 @@ actor AISessionStore {
             releaseProcessLock()
             throw AISessionStoreError.persistenceFailed(String(describing: error))
         }
+    }
+
+    /// A second instance cannot own crash recovery or writes, but it must still
+    /// be able to show the history the owning instance has persisted.
+    private func openReadOnly() throws -> AIDatabase {
+        guard FileManager.default.fileExists(atPath: databaseFile.path) else {
+            throw AISessionStoreError.storeInUse
+        }
+        let database = try AIDatabase(url: databaseFile, readOnly: true)
+        guard try readSchemaVersion(in: database) <= Self.schemaVersion else {
+            throw AISessionStoreError.unsupportedSchema
+        }
+        self.database = database
+        isReadOnly = true
+        return database
+    }
+
+    /// Opens the store and reports whether this process only has read access.
+    func accessMode() throws -> Bool {
+        _ = try open()
+        return isReadOnly
     }
 
     private func releaseProcessLock() {
@@ -224,11 +261,11 @@ actor AISessionStore {
     private func acquireProcessLock(in directory: URL) throws {
         guard lockFileDescriptor == nil else { return }
         let path = directory.appendingPathComponent("ai-sessions.lock").path
-        let descriptor = Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW, S_IRUSR | S_IWUSR)
+        let descriptor = Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
         guard descriptor >= 0 else { throw AISessionStoreError.persistenceFailed("无法安全打开 AI 会话锁文件。") }
         guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
             Darwin.close(descriptor)
-            throw AISessionStoreError.persistenceFailed("AI 会话数据库已由另一个进程使用。")
+            throw AISessionStoreError.storeInUse
         }
         guard fchmod(descriptor, S_IRUSR | S_IWUSR) == 0 else {
             flock(descriptor, LOCK_UN)
@@ -339,43 +376,56 @@ actor AISessionStore {
     /// from a new conversation's default. These rows have no session foreign key.
     func permissionPreferences() throws -> [AIPermissionScope: AIPermissionMode] {
         let database = try open()
+        if database.isReadOnly {
+            return try readPermissionPreferences(in: database, persistMissing: false)
+        }
         do {
             try database.execute("BEGIN IMMEDIATE;")
-            var result: [AIPermissionScope: AIPermissionMode] = [:]
-            for scope in AIPermissionScope.allCases {
-                let saved = try database.prepare("SELECT permission FROM permission_preferences WHERE scope=?;")
-                try saved.bind(scope.rawValue, at: 1)
-                if try saved.stepRow() {
-                    guard let raw = saved.text(0), let mode = AIPermissionMode(rawValue: raw) else {
-                        throw AISessionStoreError.persistenceFailed("AI 权限设置无法读取。")
-                    }
-                    result[scope] = mode
-                    continue
-                }
-                let history = try database.prepare("""
-                SELECT s.target_json, e.payload_json FROM events e JOIN sessions s ON s.session_id=e.session_id
-                WHERE e.event_type=? ORDER BY e.timestamp DESC, e.rowid DESC;
-                """)
-                try history.bind(AISessionEventType.permissionChanged.rawValue, at: 1)
-                var mode: AIPermissionMode = .readOnly
-                while try history.stepRow() {
-                    guard let targetData = history.data(0), let payloadData = history.data(1) else {
-                        throw AISessionStoreError.persistenceFailed("历史权限记录无法读取。")
-                    }
-                    let target = try decodeJSON(AITargetSnapshot.self, targetData)
-                    guard AIPermissionScope(hostID: target.hostID) == scope else { continue }
-                    let payload = try decodeJSON(AISessionEventPayload.self, payloadData)
-                    if case .permissionChanged(_, let chosen) = payload { mode = chosen; break }
-                }
-                try writePermission(mode, scope: scope, in: database)
-                result[scope] = mode
-            }
+            let result = try readPermissionPreferences(in: database, persistMissing: true)
             try database.execute("COMMIT;")
             return result
         } catch {
             try? database.execute("ROLLBACK;")
             throw persistence(error)
         }
+    }
+
+    private func readPermissionPreferences(
+        in database: AIDatabase,
+        persistMissing: Bool
+    ) throws -> [AIPermissionScope: AIPermissionMode] {
+        var result: [AIPermissionScope: AIPermissionMode] = [:]
+        for scope in AIPermissionScope.allCases {
+            let saved = try database.prepare("SELECT permission FROM permission_preferences WHERE scope=?;")
+            try saved.bind(scope.rawValue, at: 1)
+            if try saved.stepRow() {
+                guard let raw = saved.text(0), let mode = AIPermissionMode(rawValue: raw) else {
+                    throw AISessionStoreError.persistenceFailed("AI 权限设置无法读取。")
+                }
+                result[scope] = mode
+                continue
+            }
+            let history = try database.prepare("""
+            SELECT s.target_json, e.payload_json FROM events e JOIN sessions s ON s.session_id=e.session_id
+            WHERE e.event_type=? ORDER BY e.timestamp DESC, e.rowid DESC;
+            """)
+            try history.bind(AISessionEventType.permissionChanged.rawValue, at: 1)
+            var mode: AIPermissionMode = .readOnly
+            while try history.stepRow() {
+                guard let targetData = history.data(0), let payloadData = history.data(1) else {
+                    throw AISessionStoreError.persistenceFailed("历史权限记录无法读取。")
+                }
+                let target = try decodeJSON(AITargetSnapshot.self, targetData)
+                guard AIPermissionScope(hostID: target.hostID) == scope else { continue }
+                let payload = try decodeJSON(AISessionEventPayload.self, payloadData)
+                if case .permissionChanged(_, let chosen) = payload { mode = chosen; break }
+            }
+            if persistMissing {
+                try writePermission(mode, scope: scope, in: database)
+            }
+            result[scope] = mode
+        }
+        return result
     }
 
     private func writePermission(_ mode: AIPermissionMode, scope: AIPermissionScope, in database: AIDatabase) throws {

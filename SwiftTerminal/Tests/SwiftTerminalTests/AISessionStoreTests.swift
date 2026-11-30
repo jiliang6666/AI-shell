@@ -779,8 +779,8 @@ func sessionStateEventsRestoreSnapshot() async throws {
     #expect(loaded.configuration == configuration)
 }
 
-@Test("A second session store cannot acquire the database while another store owns its lock")
-func sessionStoreRejectsCompetingProcessLock() async throws {
+@Test("A second session store reads the database read-only while another store owns its lock")
+func sessionStoreFallsBackToReadOnlyForCompetingProcess() async throws {
     let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("AISessionProcessLock-\(UUID().uuidString)", isDirectory: true)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -789,9 +789,8 @@ func sessionStoreRejectsCompetingProcessLock() async throws {
         let firstStore = AISessionStore(directory: directory)
         let created = try await firstStore.create(target: .local(workingDirectory: nil), modelProfileID: nil)
         let competingStore = AISessionStore(directory: directory)
-        await #expect(throws: AISessionStoreError.self) {
-            _ = try await competingStore.list()
-        }
+        #expect(try await competingStore.list().map(\.id) == [created.id])
+        #expect(try await competingStore.accessMode())
         #expect(try await firstStore.load(sessionID: created.id).id == created.id)
         return created.id
     }

@@ -156,6 +156,69 @@ func sessionOwnershipLockRejectsSecondProcess() async throws {
     #expect(try probeSessionLock(lock) == 0)
 }
 
+@Test("A second store reads the owner's history but cannot write")
+func secondaryStoreFallsBackToReadOnlyHistory() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AIReadOnlyOwner-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let writer = AISessionStore(directory: directory)
+    let session = try await writer.create(target: .local(workingDirectory: nil), modelProfileID: nil)
+    let event = AINewSessionEvent(sessionID: session.id, type: .userMessage,
+        payload: AISessionEventPayload.userMessage(messageID: UUID(), content: "read-only history").data)
+    let receipt = try await writer.append([event], expectedRevision: session.revision)
+
+    let reader = AISessionStore(directory: directory)
+    #expect(try await reader.accessMode())
+    #expect(try await reader.list().map(\.id) == [session.id])
+    #expect(try await reader.load(sessionID: session.id).messages.map(\.content) == ["read-only history"])
+    let preferences = try await reader.permissionPreferences()
+    #expect(preferences[.local] == .readOnly)
+    await #expect(throws: AISessionStoreError.storeInUse) {
+        try await reader.create(target: .local(workingDirectory: nil), modelProfileID: nil)
+    }
+    let blocked = AINewSessionEvent(sessionID: session.id, type: .userMessage,
+        payload: AISessionEventPayload.userMessage(messageID: UUID(), content: "blocked").data)
+    await #expect(throws: AISessionStoreError.storeInUse) {
+        try await reader.append([blocked], expectedRevision: receipt.revision)
+    }
+    #expect(try await writer.load(sessionID: session.id).messages.count == 1)
+}
+
+@Test("Read-only history becomes writable after the owning store is released")
+func secondaryStoreCanReopenAfterOwnerReleases() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AIReadOnlyReopen-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    var writer: AISessionStore? = AISessionStore(directory: directory)
+    _ = try await writer?.create(target: .local(workingDirectory: nil), modelProfileID: nil)
+    let reader = AISessionStore(directory: directory)
+    #expect(try await reader.accessMode())
+
+    writer = nil
+    let reopened = AISessionStore(directory: directory)
+    #expect(try await reopened.accessMode() == false)
+    let session = try await reopened.create(target: .local(workingDirectory: nil), modelProfileID: nil)
+    #expect(try await reopened.load(sessionID: session.id).id == session.id)
+}
+
+@Test("A secondary coordinator bootstraps persisted history without failing")
+@MainActor
+func secondaryCoordinatorKeepsHistoryVisible() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("AISecondaryCoordinator-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let sessions = root.appendingPathComponent("sessions")
+    let writer = AISessionStore(directory: sessions)
+    let session = try await writer.create(target: .local(workingDirectory: nil), modelProfileID: nil)
+
+    let reader = AISessionCoordinator(
+        store: AISessionStore(directory: sessions),
+        legacyArchiveURL: root.appendingPathComponent("legacy.json"),
+        resumeExecutionHistory: {}
+    )
+    await reader.bootstrap()
+    #expect(reader.bootstrapErrorMessage == nil)
+    #expect(reader.isReadOnly)
+    #expect(reader.records.map(\.id) == [session.id])
+}
+
 @Test("SQLite write contention times out visibly and leaves the transaction retryable")
 func sessionStoreWriteContentionCanRetry() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AIBusyDatabase-\(UUID())")

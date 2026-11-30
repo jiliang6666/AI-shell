@@ -1,3 +1,4 @@
+import CSQLite
 import Foundation
 import Testing
 @testable import SwiftTerminal
@@ -85,6 +86,48 @@ func modelProfileStoreReplacesDeletedProfiles() throws {
     #expect(try store.loadAll() == [retained])
     let database = try Data(contentsOf: sandbox.appendingPathComponent("model-library.sqlite3"))
     #expect(database.range(of: Data(removed.apiKey.utf8)) == nil)
+}
+
+@Test("Keyed MCode profiles migrate to direct API profiles that use the app agent")
+func modelProfileStoreMigratesKeyedMCodeProfiles() throws {
+    let sandbox = makeSandbox("MCodeDirectMigration")
+    defer { try? FileManager.default.removeItem(at: sandbox) }
+    let store = ModelProfileStore(directory: sandbox)
+    let keyed = ModelProfile(
+        name: "MiniMax",
+        baseURL: "https://api.minimax.cn/v1",
+        model: "minimax/MiniMax-M3.1-Flash",
+        apiKey: "sk-cp-fixture-not-a-real-secret",
+        channel: .mcode
+    )
+    let cliOnly = ModelProfile(
+        name: "MCode CLI",
+        baseURL: "",
+        model: "MiniMax-M3.1-Flash",
+        apiKey: "",
+        channel: .mcode
+    )
+    try store.saveAll([keyed, cliOnly], activeID: keyed.id)
+
+    let databaseURL = sandbox.appendingPathComponent("model-library.sqlite3")
+    var database: OpaquePointer?
+    #expect(sqlite3_open(databaseURL.path, &database) == SQLITE_OK)
+    defer { if database != nil { sqlite3_close(database) } }
+    #expect(sqlite3_exec(database, "PRAGMA user_version = 3;", nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(database)
+    database = nil
+
+    let migrated = try store.loadAll()
+    let direct = try #require(migrated.first { $0.id == keyed.id })
+    #expect(direct.channel == .openAICompatible)
+    #expect(direct.baseURL == "https://api.minimax.cn/v1")
+    #expect(direct.model == "MiniMax-M3.1-Flash")
+    #expect(direct.apiKey == "sk-cp-fixture-not-a-real-secret")
+    #expect(direct.isConfigured)
+
+    let untouched = try #require(migrated.first { $0.id == cliOnly.id })
+    #expect(untouched.channel == .mcode)
+    #expect(untouched.model == "MiniMax-M3.1-Flash")
 }
 
 @Test("Command parameters are shell-escaped as individual arguments")

@@ -19,7 +19,7 @@ enum ModelChannel: String, Codable, CaseIterable, Identifiable, Sendable {
         case .openAICompatible:
             "通过 HTTP 调用 Chat Completions 或兼容接口，支持流式回复和栈桥的终端工具。"
         case .mcode:
-            "调用本机 MiniMax Code 命令行工具，使用已有 MCode 登录；可调用 mcode 自带的本机工具，不接入栈桥的终端工具与权限卡。"
+            "调用本机 MiniMax Code 命令行工具，会在 MiniMax Code 中生成会话，且不读取 API Key。要用 M Plan 积分直连并交给栈桥自己的 agent 执行，请改选「OpenAI 兼容」。"
         }
     }
 }
@@ -207,7 +207,7 @@ struct ModelProfileStore {
             do {
                 try database.execute("CREATE TABLE model_profiles (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, api_key TEXT NOT NULL, context_window INTEGER, channel TEXT NOT NULL DEFAULT 'openai_compatible');")
                 try database.execute("CREATE TABLE model_library_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);")
-                try database.execute("PRAGMA user_version = 3;")
+                try database.execute("PRAGMA user_version = 4;")
                 try database.execute("COMMIT;")
             } catch {
                 try? database.execute("ROLLBACK;")
@@ -218,7 +218,7 @@ struct ModelProfileStore {
             do {
                 try database.execute("ALTER TABLE model_profiles ADD COLUMN context_window INTEGER;")
                 try database.execute("ALTER TABLE model_profiles ADD COLUMN channel TEXT NOT NULL DEFAULT 'openai_compatible';")
-                try database.execute("PRAGMA user_version = 3;")
+                try database.execute("PRAGMA user_version = 4;")
                 try database.execute("COMMIT;")
             } catch {
                 try? database.execute("ROLLBACK;")
@@ -228,13 +228,30 @@ struct ModelProfileStore {
             try database.execute("BEGIN IMMEDIATE TRANSACTION;")
             do {
                 try database.execute("ALTER TABLE model_profiles ADD COLUMN channel TEXT NOT NULL DEFAULT 'openai_compatible';")
-                try database.execute("PRAGMA user_version = 3;")
+                try database.execute("PRAGMA user_version = 4;")
                 try database.execute("COMMIT;")
             } catch {
                 try? database.execute("ROLLBACK;")
                 throw error
             }
         case 3:
+            try database.execute("BEGIN IMMEDIATE TRANSACTION;")
+            do {
+                try database.execute("""
+                    UPDATE model_profiles
+                    SET channel = 'openai_compatible',
+                        model = CASE WHEN model LIKE 'minimax/%' THEN substr(model, 9) ELSE model END
+                    WHERE channel = 'mcode'
+                      AND trim(api_key) <> ''
+                      AND trim(base_url) <> '';
+                    """)
+                try database.execute("PRAGMA user_version = 4;")
+                try database.execute("COMMIT;")
+            } catch {
+                try? database.execute("ROLLBACK;")
+                throw error
+            }
+        case 4:
             break
         case let version:
             throw ModelProfileStoreError.unsupportedSchemaVersion(version)

@@ -10,6 +10,7 @@ struct SSHHostRowModel: Identifiable, Equatable {
     var isSelected: Bool
     var isSMB: Bool = false
     var connectionLabel: String? = nil
+    var canReconnect = false
 }
 
 /// Native macOS sidebar list for saved SSH hosts. NSTableView provides the
@@ -26,6 +27,7 @@ struct SSHHostListView: NSViewRepresentable {
     var onActivate: (UUID) -> Void
     var onEdit: (UUID) -> Void
     var onDelete: (UUID) -> Void
+    var onReconnect: ((UUID) -> Void)? = nil
     var onReorder: ((Int, Int) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -106,7 +108,10 @@ struct SSHHostListView: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             let cell = tableView.makeView(withIdentifier: Self.columnID, owner: nil) as? SSHHostCellView
                 ?? SSHHostCellView(identifier: Self.columnID)
-            cell.configure(with: rows[row])
+            let rowModel = rows[row]
+            cell.configure(with: rowModel, onReconnect: parent.onReconnect == nil ? nil : { [weak self] in
+                self?.parent.onReconnect?(rowModel.id)
+            })
             return cell
         }
 
@@ -138,9 +143,15 @@ struct SSHHostListView: NSViewRepresentable {
             parent.onActivate(rows[tableView.selectedRow].id)
         }
 
-        func menu(for row: Int) -> NSMenu? {
+        @MainActor func menu(for row: Int) -> NSMenu? {
             guard rows.indices.contains(row) else { return nil }
             let menu = NSMenu()
+            if parent.onReconnect != nil, rows[row].canReconnect {
+                let reconnect = NSMenuItem(title: "重新连接", action: #selector(reconnectFromMenu(_:)), keyEquivalent: "")
+                reconnect.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "重新连接")
+                reconnect.target = self; reconnect.representedObject = rows[row].id; menu.addItem(reconnect)
+                menu.addItem(.separator())
+            }
             let edit = NSMenuItem(title: "编辑…", action: #selector(editFromMenu(_:)), keyEquivalent: "")
             edit.target = self; edit.representedObject = rows[row].id; menu.addItem(edit)
             let delete = NSMenuItem(title: "删除连接资料…", action: #selector(deleteFromMenu(_:)), keyEquivalent: "")
@@ -148,6 +159,9 @@ struct SSHHostListView: NSViewRepresentable {
             return menu
         }
 
+        @MainActor @objc private func reconnectFromMenu(_ item: NSMenuItem) {
+            if let id = item.representedObject as? UUID { parent.onReconnect?(id) }
+        }
         @MainActor @objc private func editFromMenu(_ item: NSMenuItem) { if let id = item.representedObject as? UUID { parent.onEdit(id) } }
         @MainActor @objc private func deleteFromMenu(_ item: NSMenuItem) { if let id = item.representedObject as? UUID { parent.onDelete(id) } }
 
@@ -165,6 +179,9 @@ final class SSHHostCellView: NSTableCellView {
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let selectionBackground = NSView()
     private let contentStack = NSStackView()
+    private let titleRow = NSStackView()
+    private let reconnectButton = NSButton()
+    private var reconnectAction: (() -> Void)?
 
     init(identifier: NSUserInterfaceItemIdentifier) {
         super.init(frame: .zero)
@@ -188,17 +205,40 @@ final class SSHHostCellView: NSTableCellView {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+        reconnectButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "重新连接")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 10, weight: .semibold))
+        reconnectButton.isBordered = false
+        reconnectButton.imagePosition = .imageOnly
+        reconnectButton.imageScaling = .scaleProportionallyDown
+        reconnectButton.focusRingType = .none
+        reconnectButton.target = self
+        reconnectButton.action = #selector(reconnectClicked(_:))
+        reconnectButton.toolTip = "重新连接"
+        reconnectButton.setAccessibilityLabel("重新连接")
+        reconnectButton.setContentHuggingPriority(.required, for: .horizontal)
+        reconnectButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        reconnectButton.translatesAutoresizingMaskIntoConstraints = false
+        reconnectButton.isHidden = true
+
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = 4
+        titleRow.translatesAutoresizingMaskIntoConstraints = false
+        titleRow.addArrangedSubview(titleLabel)
+        titleRow.addArrangedSubview(reconnectButton)
+
         subtitleLabel.font = .systemFont(ofSize: 10)
         subtitleLabel.textColor = .secondaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let textStack = NSStackView(views: [titleLabel, subtitleLabel])
+        let textStack = NSStackView(views: [titleRow, subtitleLabel])
         textStack.orientation = .vertical
         textStack.alignment = .leading
         textStack.spacing = 1
         textStack.translatesAutoresizingMaskIntoConstraints = false
+        textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         contentStack.orientation = .horizontal
         contentStack.alignment = .centerY
@@ -213,6 +253,8 @@ final class SSHHostCellView: NSTableCellView {
         NSLayoutConstraint.activate([
             dot.widthAnchor.constraint(equalToConstant: 7),
             dot.heightAnchor.constraint(equalToConstant: 7),
+            reconnectButton.widthAnchor.constraint(equalToConstant: 16),
+            reconnectButton.heightAnchor.constraint(equalToConstant: 16),
 
             // Same visible geometry as TerminalWorkspace.sessionRow(_:).
             // The table cell already starts 6pt into the sidebar, so the
@@ -230,7 +272,12 @@ final class SSHHostCellView: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(with row: SSHHostRowModel) {
+    @MainActor @objc private func reconnectClicked(_ sender: NSButton) {
+        reconnectAction?()
+    }
+
+    func configure(with row: SSHHostRowModel, onReconnect: (() -> Void)? = nil) {
+        reconnectAction = onReconnect
         titleLabel.stringValue = row.name
         subtitleLabel.stringValue = row.connectionLabel.map { "\($0) · \(row.endpoint)" }
             ?? (row.isConnected ? "已连接 · \(row.endpoint)" : row.endpoint)
@@ -240,7 +287,10 @@ final class SSHHostCellView: NSTableCellView {
             ? NSColor.white.withAlphaComponent(0.8)
             : .secondaryLabelColor
         dot.layer?.backgroundColor = row.isSMB ? NSColor.systemPurple.cgColor : NSColor.systemBlue.cgColor
-        setAccessibilityLabel("\(row.name)，\(row.isSMB ? "SMB" : "SSH")，\(row.endpoint)\(row.isSelected ? "，已选中" : "")")
+        reconnectButton.isHidden = !(row.canReconnect && onReconnect != nil)
+        reconnectButton.contentTintColor = row.isSelected ? .white : .controlAccentColor
+        let reconnectDescription = row.canReconnect ? "，可重新连接" : ""
+        setAccessibilityLabel("\(row.name)，\(row.isSMB ? "SMB" : "SSH")，\(row.endpoint)\(row.isSelected ? "，已选中" : "")\(reconnectDescription)")
     }
 }
 

@@ -178,8 +178,11 @@ enum TerminalSessionStore {
     private static var file: URL { directory.appendingPathComponent("terminal-sessions.json") }
 
     static func load(hosts: [SSHHost]) -> (sessions: [TerminalSession], selectedID: UUID?) {
-        guard let data = try? Data(contentsOf: file),
-              let state = try? JSONDecoder().decode(PersistedTerminalState.self, from: data) else {
+        guard let data = try? Data(contentsOf: file) else {
+            let session = TerminalSession(host: nil)
+            return ([session], session.id)
+        }
+        guard let state = try? JSONDecoder().decode(PersistedTerminalState.self, from: data) else {
             let session = TerminalSession(host: nil)
             return ([session], session.id)
         }
@@ -190,10 +193,7 @@ enum TerminalSessionStore {
             }
             return TerminalSession(id: saved.id, host: nil, startingDirectory: saved.startingDirectory)
         }
-        guard !sessions.isEmpty else {
-            let session = TerminalSession(host: nil)
-            return ([session], session.id)
-        }
+        guard !sessions.isEmpty else { return ([], nil) }
         return (sessions, sessions.contains(where: { $0.id == state.selectedID }) ? state.selectedID : sessions[0].id)
     }
 

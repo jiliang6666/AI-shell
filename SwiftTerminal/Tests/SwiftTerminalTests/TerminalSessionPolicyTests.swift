@@ -96,4 +96,6 @@ func workspaceSelectionFillsMissingOrStaleSessions() {
     #expect(WorkspaceSelectionPolicy.restoredSelectedSessionID(sessions, selectedID: nil) == first.id)
     #expect(WorkspaceSelectionPolicy.restoredSelectedSessionID(sessions, selectedID: missingID) == first.id)
     #expect(WorkspaceSelectionPolicy.restoredSelectedSessionID(sessions, selectedID: remote.id) == remote.id)
+    #expect(WorkspaceSelectionPolicy.restoredSelectedSessionID([], selectedID: nil) == nil)
+    #expect(WorkspaceSelectionPolicy.restoredSelectedSessionID([], selectedID: missingID) == nil)
 }

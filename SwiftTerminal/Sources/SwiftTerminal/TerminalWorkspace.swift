@@ -172,9 +172,9 @@ private final class AssistantModelRegistry {
 
     func deleteHistory(for terminalID: UUID) async throws {
         await models[terminalID]?.prepareForTerminalDeletion()
+        defer { models.removeValue(forKey: terminalID) }
         try await AISessionCoordinator.shared.deleteTerminalHistory(terminalID: terminalID)
         try ExecutionHistoryStore.deleteHistory(terminalSessionID: terminalID)
-        models.removeValue(forKey: terminalID)
     }
 }
 
@@ -326,7 +326,7 @@ struct TerminalWorkspace: View {
                 reduceMotion ? nil : .easeOut(duration: 0.2),
                 value: quickCommandNotices.map(\.id)
             )
-            .focusedSceneValue(\.terminalActionsAvailable, !isSMBTarget && page == .terminal)
+            .focusedSceneValue(\.terminalActionsAvailable, !isSMBTarget && page == .terminal && selectedSession != nil)
             .background(WorkspaceWindowReader { window in
                 workspaceWindowNumber = window.windowNumber
                 if page == .terminal, !isSMBTarget,
@@ -1093,13 +1093,17 @@ struct TerminalWorkspace: View {
                 } else {
                     SSHHostListView(
                         rows: entries.map { entry in
-                            SSHHostRowModel(
+                            let connectionState = entry.session.map {
+                                sshConnectionStates[$0.id, default: .connecting]
+                            }
+                            return SSHHostRowModel(
                                 id: entry.host.id,
                                 name: entry.host.displayName,
                                 endpoint: entry.host.endpoint,
-                                isConnected: entry.session.map { sshConnectionStates[$0.id] == .connected } ?? false,
+                                isConnected: connectionState == .connected,
                                 isSelected: entry.session.map { sidebarSelection == .session($0.id) } ?? false,
-                                connectionLabel: entry.session.map { sshConnectionStates[$0.id, default: .connecting].label }
+                                connectionLabel: connectionState?.label,
+                                canReconnect: connectionState?.canRetry == true
                             )
                         },
                         onActivate: { id in
@@ -1113,6 +1117,10 @@ struct TerminalWorkspace: View {
                         onDelete: { id in
                             guard let host = hosts.first(where: { $0.id == id }) else { return }
                             pendingDelete = host
+                        },
+                        onReconnect: { id in
+                            guard let session = entries.first(where: { $0.id == id })?.session else { return }
+                            reconnectSession(session)
                         }
                     )
                     .frame(height: CGFloat(entries.count) * SSHHostListView.rowHeight)
@@ -1172,7 +1180,7 @@ struct TerminalWorkspace: View {
                     .foregroundStyle(isSelected ? Color.white.opacity(0.8) : Color.secondary)
             }
             Spacer(minLength: 0)
-            if sessions.count > 1, hoveredSessionID == session.id || selectedSessionID == session.id {
+            if hoveredSessionID == session.id || selectedSessionID == session.id {
                 Button {
                     closeSession(session)
                 } label: {
@@ -1267,6 +1275,12 @@ struct TerminalWorkspace: View {
             )
             .id(session.id)
             .disabled(closingSessionIDs.contains(session.id))
+        } else {
+            ContentUnavailableView(
+                "没有打开的会话",
+                systemImage: "sparkles",
+                description: Text("新建终端或连接 SSH 主机后，可以在这里使用 AI 助手。")
+            )
         }
     }
 
@@ -1414,7 +1428,7 @@ struct TerminalWorkspace: View {
                 .font(.system(size: 12))
                 .foregroundStyle(isSelected ? .primary : .secondary)
                 .lineLimit(1)
-            if sessions.count > 1, isSelected || hoveredSessionID == session.id {
+            if isSelected || hoveredSessionID == session.id {
                 Button {
                     closeSession(session)
                 } label: {
@@ -1494,10 +1508,9 @@ struct TerminalWorkspace: View {
                         .id("\(session.id.uuidString)-\(sessionRestartTokens[session.id, default: 0])")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .overlay {
-                            if session.host == nil, exitedSessionIDs.contains(session.id), isPrimary || isSecondary {
+                            if exitedSessionIDs.contains(session.id), isPrimary || isSecondary {
                                 Button {
-                                    exitedSessionIDs.remove(session.id)
-                                    sessionRestartTokens[session.id, default: 0] += 1
+                                    reconnectSession(session)
                                 } label: {
                                     Label(session.host == nil ? "重新启动终端" : "重新连接", systemImage: "arrow.clockwise")
                                 }
@@ -1541,6 +1554,20 @@ struct TerminalWorkspace: View {
             }
             .clipped()
         }
+        .overlay {
+            if sessions.isEmpty {
+                ContentUnavailableView {
+                    Label("没有打开的连接", systemImage: "terminal")
+                } description: {
+                    Text("新建本机终端，或从左侧 SSH 列表连接主机。")
+                } actions: {
+                    Button("新建本机终端") { addSession(host: nil) }
+                        .buttonStyle(.borderedProminent)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: .textBackgroundColor))
+            }
+        }
     }
 
     @ViewBuilder
@@ -1581,9 +1608,7 @@ struct TerminalWorkspace: View {
                     }
                     if state.canRetry {
                         Button {
-                            exitedSessionIDs.remove(session.id)
-                            sshConnectionStates[session.id] = .connecting
-                            sessionRestartTokens[session.id, default: 0] += 1
+                            reconnectSession(session)
                         } label: { Image(systemName: "arrow.clockwise") }
                             .help("重新连接").accessibilityLabel("重新连接")
                     }
@@ -1671,6 +1696,15 @@ struct TerminalWorkspace: View {
         addSession(host: host)
     }
 
+    private func reconnectSession(_ session: TerminalSession) {
+        exitedSessionIDs.remove(session.id)
+        sshConnectionStates[session.id] = .connecting
+        sessionRestartTokens[session.id, default: 0] += 1
+        selectedSessionID = session.id
+        page = .terminal
+        sidebarSelection = .session(session.id)
+    }
+
     private func restartSessionIfConnectionChanged(_ session: TerminalSession, for host: SSHHost) {
         guard let currentHost = session.host,
               TerminalSessionPolicy.connectionConfigurationChanged(from: currentHost, to: host),
@@ -1714,14 +1748,14 @@ struct TerminalWorkspace: View {
     private func closeSession(_ session: TerminalSession) {
         guard !closingSessionIDs.contains(session.id) else { return }
         closingSessionIDs.insert(session.id)
+        removeClosedSession(session)
         Task { @MainActor in
             defer { closingSessionIDs.remove(session.id) }
             do {
                 try await assistantModels.deleteHistory(for: session.id)
-                removeClosedSession(session)
                 NotificationCenter.default.post(name: .terminalHistoryDeleted, object: session.id)
             } catch {
-                errorMessage = "终端聊天数据删除尚未完成，请重试关闭：\(error.localizedDescription)"
+                errorMessage = "终端已关闭，但聊天记录删除失败：\(error.localizedDescription)"
             }
         }
     }
@@ -1729,14 +1763,17 @@ struct TerminalWorkspace: View {
     private func removeClosedSession(_ session: TerminalSession) {
         guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
         if splitSessionID == session.id { splitSessionID = nil }
-        if sessions.count == 1 {
-            let replacement = TerminalSession(host: nil)
-            sessions = [replacement]
-            selectedSessionID = replacement.id
-            if !isSMBTarget { page = .terminal; sidebarSelection = .session(replacement.id) }
+        if hoveredSessionID == session.id { hoveredSessionID = nil }
+        sessions.remove(at: index)
+        guard !sessions.isEmpty else {
+            selectedSessionID = nil
+            pendingQuote = nil
+            if !isSMBTarget {
+                page = .terminal
+                sidebarSelection = .page(.terminal)
+            }
             return
         }
-        sessions.remove(at: index)
         let nextIndex = min(index, sessions.count - 1)
         if selectedSessionID == session.id { selectedSessionID = sessions[nextIndex].id }
         if case .session(let id) = sidebarSelection, id == session.id, let nextID = selectedSessionID {

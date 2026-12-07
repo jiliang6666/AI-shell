@@ -1428,17 +1428,16 @@ struct TerminalWorkspace: View {
                 .font(.system(size: 12))
                 .foregroundStyle(isSelected ? .primary : .secondary)
                 .lineLimit(1)
-            if isSelected || hoveredSessionID == session.id {
-                Button {
-                    closeSession(session)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("关闭标签")
+            Button {
+                closeSession(session)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 12, height: 12)
             }
+            .buttonStyle(.plain)
+            .help("关闭标签")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)

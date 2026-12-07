@@ -207,6 +207,7 @@ struct QuickCommandsPopover: View {
                 Image(systemName: "ellipsis")
             }
             .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .frame(width: 24)
             .disabled(!loaded)
             .accessibilityLabel("管理快捷命令：\(command.name)")

@@ -209,88 +209,128 @@ struct SettingsView: View {
     // MARK: - 模型
 
     private var modelTab: some View {
-        Form {
-            Section {
-                if let error {
-                    Label(error, systemImage: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                }
-                if profiles.isEmpty {
-                    Text("还没有模型配置。").foregroundStyle(.secondary)
-                } else {
-                    ForEach(profiles) { profile in
-                        HStack(spacing: 10) {
-                            Image(systemName: "cpu")
-                                .foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(profile.name)
-                                    if profile.id == activeProfileID {
-                                        Text("当前")
-                                            .font(.caption2)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(Color.accentColor.opacity(0.15), in: Capsule())
-                                    }
-                                }
-                                Text(profile.summaryText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            if !profile.isConfigured {
-                                Text("未完成")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                            Button {
-                                editingProfile = profile
-                            } label: {
-                                Image(systemName: "pencil")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("编辑模型")
-                            .accessibilityLabel("编辑 \(profile.name)")
-                            Menu {
-                                Button("设为当前模型") { activateProfile(profile) }
-                                    .disabled(profile.id == activeProfileID)
-                                Button("删除模型", role: .destructive) { pendingProfileDelete = profile }
-                                    .disabled(profiles.count < 2)
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                            }
-                            .menuStyle(.borderlessButton)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                }
-                if let status {
-                    Text(status).font(.caption).foregroundStyle(.secondary)
-                }
-            } header: {
-                HStack {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
                     Text("已保存的模型配置")
+                        .font(.headline)
                     Spacer()
                     Button {
                         editingProfile = ModelProfile(name: "新模型", baseURL: "https://api.openai.com/v1")
                     } label: {
                         Label("新增模型", systemImage: "plus")
                     }
-                    .buttonStyle(.borderless)
+                    .controlSize(.small)
                 }
+
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+
+                if profiles.isEmpty {
+                    Text("还没有模型配置。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 14)
+                        .padding(.horizontal, 14)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(profiles.enumerated()), id: \.element.id) { index, profile in
+                            profileRow(profile)
+                            if index < profiles.count - 1 {
+                                Divider().padding(.leading, 54)
+                            }
+                        }
+                    }
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10)
+                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    )
+                }
+
+                if let status {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("模型名称、接入方式、API 地址、模型名和 API Key 保存在当前用户的本机 SQLite 数据库中。可先保存配置，稍后补齐模型名和 API Key；未完成的配置不能用于对话。MiniMax Code 渠道只需要模型名，登录状态由本机 mcode 管理。")
+                    Text("API Key 不会包含在应用安装包中。")
+                    Button("刷新列表") { reloadProfiles() }
+                        .controlSize(.small)
+                        .padding(.top, 2)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
-            Section {
-                Text("模型名称、接入方式、API 地址、模型名和 API Key 保存在当前用户的本机 SQLite 数据库中。可先保存配置，稍后补齐模型名和 API Key；未完成的配置不能用于对话。MiniMax Code 渠道只需要模型名，登录状态由本机 mcode 管理。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("API Key 不会包含在应用安装包中。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Button("刷新列表") { reloadProfiles() }
-            }
+            .padding(20)
         }
-        .formStyle(.grouped)
+    }
+
+    private func profileRow(_ profile: ModelProfile) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cpu")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .frame(width: 28, height: 28)
+                .background(Color(nsColor: .quaternaryLabelColor).opacity(0.4), in: RoundedRectangle(cornerRadius: 7))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(profile.name)
+                        .font(.callout.weight(.semibold))
+                    if profile.id == activeProfileID {
+                        Text("当前")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                    }
+                }
+                Text(profile.summaryText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 8)
+            if !profile.isConfigured {
+                Text("未完成")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Button {
+                editingProfile = profile
+            } label: {
+                Image(systemName: "pencil")
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .help("编辑模型")
+            .accessibilityLabel("编辑 \(profile.name)")
+            Menu {
+                Button("设为当前模型") { activateProfile(profile) }
+                    .disabled(profile.id == activeProfileID)
+                Button("删除模型", role: .destructive) { pendingProfileDelete = profile }
+                    .disabled(profiles.count < 2)
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .controlSize(.small)
+            .fixedSize()
+            .help("更多操作")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
     }
 
     // MARK: - 数据
@@ -449,64 +489,154 @@ private struct ModelProfileEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("模型配置")
-                .font(.title3.weight(.semibold))
-            Form {
-                TextField("配置名称", text: $profile.name, prompt: Text("例如 DeepSeek"))
-                Picker("接入方式", selection: $profile.channel) {
-                    ForEach(ModelChannel.allCases) { channel in
-                        Text(channel.title).tag(channel)
-                    }
-                }
-                Text(profile.channel.summary)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if profile.channel == .mcode {
-                    Picker("账号地区", selection: $mcodeRegion) {
-                        ForEach(MCodeAccountSetup.Region.allCases) { region in
-                            Text(region.title).tag(region)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        Button("安装或登录 MiniMax Code") { openMCodeSetup() }
-                            .disabled(isOpeningMCodeSetup)
-                        if isOpeningMCodeSetup { ProgressView().controlSize(.small) }
-                    }
-                    Text(mcodeSetupMessage ?? "首次使用会打开终端，安装官方命令行工具并在浏览器授权。已有登录可以直接保存并测试连接。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else {
-                    TextField("API 地址", text: $profile.baseURL, prompt: Text("https://api.example.com/v1"))
-                }
-                TextField(
-                    "模型名",
-                    text: $profile.model,
-                    prompt: Text(profile.channel == .mcode ? "例如 MiniMax-M3.1-Flash" : "例如 deepseek-chat")
-                )
-                TextField("上下文容量", text: $contextCapacityText, prompt: Text("例如 1m、256k；留空表示未知"))
-                    .accessibilityLabel("模型上下文容量")
-                if profile.channel == .openAICompatible {
-                    SecureField("API Key", text: $profile.apiKey, prompt: Text("稍后也可以填写"))
-                }
-            }
-            if let error {
-                Text(error).font(.caption).foregroundStyle(.red)
-            }
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                Button("保存") { save() }
-                    .buttonStyle(.borderedProminent)
-            }
+        VStack(spacing: 0) {
+            header
+            Divider()
+            form
+            Divider()
+            footer
         }
-        .padding(20)
-        .frame(width: 500, height: 470)
+        .frame(width: 560)
         .onChange(of: profile.channel) { _, channel in
             if channel == .mcode, profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 profile.model = ModelProfile.mcodeDefaultModel
             }
         }
+    }
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "cpu")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(.tint)
+                .frame(width: 36, height: 36)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 9))
+            VStack(alignment: .leading, spacing: 2) {
+                Text("模型配置")
+                    .font(.headline)
+                Text(profile.channel.title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+    }
+
+    private var form: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                fieldRow("配置名称") {
+                    TextField("配置名称", text: $profile.name, prompt: Text("例如 DeepSeek"))
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                }
+                fieldRow("接入方式") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("接入方式", selection: $profile.channel) {
+                            ForEach(ModelChannel.allCases) { channel in
+                                Text(channel.title).tag(channel)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.large)
+                        helper(profile.channel.summary)
+                    }
+                }
+                if profile.channel == .mcode {
+                    fieldRow("账号地区") {
+                        Picker("账号地区", selection: $mcodeRegion) {
+                            ForEach(MCodeAccountSetup.Region.allCases) { region in
+                                Text(region.title).tag(region)
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.large)
+                    }
+                    fieldRow("账号登录") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Button("安装或登录 MiniMax Code") { openMCodeSetup() }
+                                    .disabled(isOpeningMCodeSetup)
+                                if isOpeningMCodeSetup { ProgressView().controlSize(.small) }
+                            }
+                            helper(mcodeSetupMessage ?? "首次使用会打开终端，安装官方命令行工具并在浏览器授权。已有登录可以直接保存并测试连接。")
+                        }
+                    }
+                } else {
+                    fieldRow("API 地址") {
+                        TextField("API 地址", text: $profile.baseURL, prompt: Text("https://api.example.com/v1"))
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.large)
+                    }
+                }
+                fieldRow("模型名") {
+                    TextField(
+                        "模型名",
+                        text: $profile.model,
+                        prompt: Text(profile.channel == .mcode ? "例如 MiniMax-M3.1-Flash" : "例如 deepseek-chat")
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.large)
+                }
+                fieldRow("上下文容量") {
+                    TextField("上下文容量", text: $contextCapacityText, prompt: Text("例如 1m、256k；留空表示未知"))
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
+                        .accessibilityLabel("模型上下文容量")
+                }
+                if profile.channel == .openAICompatible {
+                    fieldRow("API Key") {
+                        SecureField("API Key", text: $profile.apiKey, prompt: Text("稍后也可以填写"))
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.large)
+                    }
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    private func fieldRow<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(alignment: .top, spacing: 16) {
+            Text(title)
+                .font(.callout)
+                .frame(width: 88, alignment: .trailing)
+                .padding(.top, 7)
+            VStack(alignment: .leading, spacing: 6) {
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func helper(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button("取消") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+            Button("保存") { save() }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
     }
 
     private func save() {

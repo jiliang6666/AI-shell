@@ -70,6 +70,14 @@ struct SwiftTerminalApp: App {
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
             }
+            CommandMenu("标签页") {
+                ForEach(1...9, id: \.self) { number in
+                    Button("切换到标签页 \(number)") {
+                        NotificationCenter.default.post(name: .selectTerminalTab, object: number)
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character("\(number)")), modifiers: .command)
+                }
+            }
         }
 
         Settings {
@@ -108,6 +116,7 @@ extension Notification.Name {
     static let conversationArchiveChanged = Notification.Name("SwiftTerminal.conversationArchiveChanged")
     static let showCommandPalette = Notification.Name("SwiftTerminal.showCommandPalette")
     static let fileTransferFinished = Notification.Name("SwiftTerminal.fileTransferFinished")
+    static let selectTerminalTab = Notification.Name("SwiftTerminal.selectTerminalTab")
 }
 
 private struct TerminalActionsAvailableKey: FocusedValueKey { typealias Value = Bool }

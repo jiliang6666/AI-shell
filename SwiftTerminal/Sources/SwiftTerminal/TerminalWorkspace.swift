@@ -121,6 +121,14 @@ enum WorkspaceSelectionPolicy {
     }
 }
 
+enum WorkspaceTabSelectionPolicy {
+    static func session(atTabNumber tabNumber: Int, in sessions: [TerminalSession]) -> TerminalSession? {
+        let index = tabNumber - 1
+        guard sessions.indices.contains(index) else { return nil }
+        return sessions[index]
+    }
+}
+
 enum WorkspaceWindowGeometry {
     static let sidebarWidth: CGFloat = 225
     static let assistantWidth: CGFloat = 345
@@ -393,6 +401,13 @@ struct TerminalWorkspace: View {
             .onReceive(NotificationCenter.default.publisher(for: .clearTerminal)) { _ in
                 guard ownsKeyWindow else { return }
                 if !isSMBTarget, page == .terminal, let id = selectedSession?.id { terminalViews.clear(id: id) }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .selectTerminalTab)) { notification in
+                guard ownsKeyWindow,
+                      let tabNumber = notification.object as? Int,
+                      let session = WorkspaceTabSelectionPolicy.session(atTabNumber: tabNumber, in: sessions)
+                else { return }
+                selectTerminalSession(session)
             }
             .onReceive(NotificationCenter.default.publisher(for: .workspaceDataChanged)) { _ in
                 workspaceData = WorkspaceDataStore.load()
@@ -874,7 +889,7 @@ struct TerminalWorkspace: View {
             )
         ]
 
-        entries += sessions.map { session in
+        entries += sessions.enumerated().map { index, session in
             CommandPaletteEntry(
                 id: "session.\(session.id.uuidString)",
                 title: session.title,
@@ -882,11 +897,8 @@ struct TerminalWorkspace: View {
                 systemImage: session.host == nil ? "laptopcomputer" : "network",
                 group: "终端会话",
                 keywords: [session.title, session.host?.address ?? "本机", "terminal"],
-                action: {
-                    selectedSessionID = session.id
-                    page = .terminal
-                    sidebarSelection = .session(session.id)
-                }
+                shortcut: index < 9 ? "⌘\(index + 1)" : nil,
+                action: { selectTerminalSession(session) }
             )
         }
 
@@ -1455,6 +1467,12 @@ struct TerminalWorkspace: View {
             hoveredSessionID = hovering ? session.id : (hoveredSessionID == session.id ? nil : hoveredSessionID)
         }
         .help(session.host == nil ? "本机终端" : session.host!.endpoint)
+    }
+
+    private func selectTerminalSession(_ session: TerminalSession) {
+        selectedSessionID = session.id
+        page = .terminal
+        sidebarSelection = .session(session.id)
     }
 
     private var terminalPanes: some View {

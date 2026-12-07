@@ -38,7 +38,7 @@ It adheres to macOS Human Interface Guidelines, avoids unnecessary UI friction, 
 - **High-Performance PTY Rendering**: Powered by the SwiftTerm emulation library and macOS POSIX pseudo-terminals (defaulting to `/bin/zsh`), offering smooth, high-refresh-rate text rendering.
 - **OSC 133 Semantic Prompt Integration**: Injects semantic prompt markers via an isolated bootstrap script located in `~/Library/Application Support/SwiftTerminal/bootstrap/` — **without modifying, appending to, or polluting user `~/.zshrc` or dotfiles**.
 - **Click-to-Position Cursor on Active Prompt**: Using Zsh Line Editor (ZLE) `CURSOR` mapping, clicking anywhere inside the active, unsubmitted command line moves the cursor directly to the clicked offset. Handles wide characters (CJK), word boundaries, wrapped lines, and multiline inputs. Historical terminal output and fullscreen programs (`vim`, `less`, `top`) retain standard text selection and native mouse handling.
-- **Workspace Navigation**: Multitab support (`⌘T`), split-pane layout with draggable dividers, output search and navigation (`⌘F` / `⌘G` / `⇧⌘G`), screen clearing (`⌘K`), and collapsible sidebars (`⌃⌘S`). Closing the last tab retains the window and respawns a clean shell; closing the window keeps the app active in the Dock.
+- **Workspace Navigation**: Multitab support (`⌘T`), direct tab switching (`⌘1` – `⌘9`), split-pane layout with draggable dividers, output search and navigation (`⌘F` / `⌘G` / `⇧⌘G`), screen clearing (`⌘K`), collapsible sidebars (`⌃⌘S`), and a shortcut reference in Settings. Closing the last tab retains the window and respawns a clean shell; closing the window keeps the app active in the Dock.
 - **Appearance & Preferences**: Configurable font size, cursor styles (block, underline, bar, program-driven), scrollback buffer limit, and curated color palettes (Follow System, Nord, Dracula, Solarized Dark).
 
 ### 2. Guarded AI Operations & Command Driver
@@ -89,6 +89,7 @@ It adheres to macOS Human Interface Guidelines, avoids unnecessary UI friction, 
 | Shortcut | Description |
 |---|---|
 | `⌘T` | New terminal tab |
+| `⌘1` – `⌘9` | Switch to the terminal tab at that position |
 | `⌘W` | Close active tab (last tab resets shell and keeps window) |
 | `⌘F` | Show terminal search bar |
 | `⌘G` / `⇧⌘G` | Find next / previous match |

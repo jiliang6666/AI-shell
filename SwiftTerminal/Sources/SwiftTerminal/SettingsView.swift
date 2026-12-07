@@ -34,6 +34,8 @@ struct SettingsView: View {
                 .tabItem { Label("更新", systemImage: "arrow.down.circle") }
             dataTab
                 .tabItem { Label("数据", systemImage: "externaldrive") }
+            ShortcutSettingsPanel()
+                .tabItem { Label("快捷键", systemImage: "keyboard") }
         }
         .frame(width: 560, height: 440)
         .task { reloadProfiles() }

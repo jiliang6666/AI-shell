@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import SwiftTerminal
@@ -804,6 +805,7 @@ private func makeHTTPModel(
     status: Int,
     retryAfter: String?,
     workspace: WorkspaceData = WorkspaceData(),
+    sshHost: SSHHost? = nil,
     retrySleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { delay in
         try await Task.sleep(for: .seconds(delay))
     }
@@ -813,7 +815,7 @@ private func makeHTTPModel(
     try profileStore.saveAll([profile], activeID: profile.id)
     let sessionID = UUID()
     let terminalID = UUID()
-    let target = AITargetSnapshot(hostID: nil, terminalSessionID: terminalID, workingDirectory: nil, displayName: "本机")
+    let target = AITargetSnapshot(hostID: sshHost?.id, terminalSessionID: terminalID, workingDirectory: nil, displayName: sshHost?.name ?? "本机")
     let coordinator = AISessionCoordinator(
         store: AISessionStore(directory: directory.appendingPathComponent("sessions", isDirectory: true)),
         legacyArchiveURL: directory.appendingPathComponent("legacy-conversations.json"),
@@ -824,6 +826,8 @@ private func makeHTTPModel(
         httpStreamResponse(status: status, headers: retryAfter.map { ["Retry-After": $0] } ?? [:])
     ])
     let model = TerminalAIModel(
+        target: sshHost,
+        workingDirectory: "/Users/example/stale-local-directory",
         terminalSessionID: terminalID,
         conversationID: sessionID,
         modelProfileStore: profileStore,
@@ -836,6 +840,68 @@ private func makeHTTPModel(
     )
     let owner = AIRequestOwner(sessionID: sessionID, turnID: nil, maintenanceID: UUID(), stepIndex: 0, purpose: "transport_test", attemptIndex: 0)
     return (model, coordinator, transport, owner)
+}
+
+@Test("SSH terminal cd updates the preferred directory for the next AI request and command")
+@MainActor
+func sshTerminalDirectoryTracksCd() async throws {
+    _ = NSApplication.shared
+    let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("SSHDirectoryContext-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let host = SSHHost(name: "NAS", address: "nas.invalid", username: "admin", remoteShell: "zsh")
+    let (model, _, transport, _) = try await makeHTTPModel(
+        directory: directory, status: 200, retryAfter: nil, sshHost: host)
+    defer { model.stop() }
+    #expect(model.permission == .readOnly)
+    let generation = UUID()
+    var remoteDirectory = "/volume1/project"
+    model.terminalBindingProvider = {
+        TerminalBindingStatus(available: true, generation: generation, reason: nil,
+            remoteDirectory: remoteDirectory)
+    }
+    var proposedDirectories: [String?] = []
+    model.terminalCommandRunner = { proposal in
+        proposedDirectories.append(proposal.workingDirectory)
+        if proposedDirectories.count == 1 { remoteDirectory = "/volume1/project/新目录" }
+        return ShellCommandResult(output: "README.md", exitCode: 0, timedOut: false)
+    }
+    func commandResponse(_ id: String) throws -> AIHTTPStreamResponse {
+        let arguments = String(decoding: try JSONSerialization.data(
+            withJSONObject: ["command": "pwd", "purpose": "确认目录"]), as: UTF8.self)
+        let delta: [String: Any] = ["choices": [["delta": ["tool_calls": [[
+            "index": 0, "id": id, "type": "function",
+            "function": ["name": "run_command", "arguments": arguments]
+        ]]], "finish_reason": "tool_calls"]]]
+        let json = String(decoding: try JSONSerialization.data(withJSONObject: delta), as: UTF8.self)
+        return httpStreamResponse(status: 200, body: "data: \(json)\n\ndata: [DONE]\n\n")
+    }
+    await transport.replaceResponses([
+        try commandResponse("first-pwd"),
+        try commandResponse("second-pwd"),
+        httpStreamResponse(status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    ])
+    #expect(await model.send("读取当前目录的 README"))
+    await model.waitForCurrentTurnCompletion()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while model.isWorking, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+    }
+    #expect(!model.isWorking)
+    #expect(proposedDirectories == ["/volume1/project", "/volume1/project/新目录"])
+    let requests = await transport.capturedRequests()
+    #expect(requests.count == 3)
+    let prompts = try requests.map { request -> String in
+        let body = try #require(request.httpBody)
+        let object = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let messages = try #require(object["messages"] as? [[String: Any]])
+        return try #require(messages.first { $0["role"] as? String == "system" }?["content"] as? String)
+    }
+    #expect(prompts[0].contains("/volume1/project"))
+    #expect(!prompts[0].contains("/Users/example/stale-local-directory」"))
+    #expect(!prompts[0].contains("/volume1/project/新目录"))
+    #expect(prompts[1].contains("/volume1/project/新目录"))
+    #expect(prompts[2].contains("/volume1/project/新目录"))
 }
 
 @Test("A modifying saved action waits for a visible confirmation before dispatch", arguments: [false, true])

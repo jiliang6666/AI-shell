@@ -120,7 +120,7 @@ enum TerminalCursorPreference: String, CaseIterable, Identifiable {
 
 @MainActor
 enum TerminalAppearanceApplier {
-    static func apply(_ appearance: TerminalAppearance, to terminal: LocalProcessTerminalView) {
+    static func apply(_ appearance: TerminalAppearance, to terminal: TerminalPaneView) {
         let font = NSFont.monospacedSystemFont(ofSize: appearance.fontSize, weight: .regular)
         // SwiftTerm's font setter resizes and soft-resets even for the same
         // font. Ordinary SwiftUI updates must not clear a live prompt's marks.
@@ -130,10 +130,7 @@ enum TerminalAppearanceApplier {
 
         reassertColors(appearance, to: terminal)
 
-        // Reset explicit overrides to the standard blinking block when users
-        // switch back to program-controlled cursor behavior. Applications can
-        // then change it normally with DECSCUSR.
-        terminal.getTerminal().setCursorStyle(appearance.cursor.swiftTermStyle ?? .blinkBlock)
+        terminal.applyCursorPreference(appearance.cursor)
         let scrollback = max(0, appearance.scrollbackLines)
         terminal.getTerminal().changeScrollback(scrollback == 0 ? nil : scrollback)
     }

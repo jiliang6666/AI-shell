@@ -615,11 +615,26 @@ struct TerminalWorkspace: View {
         persistSessions()
         guard !isSMBTarget, let newValue else { return }
         if sidebarSelection != .session(newValue) { sidebarSelection = .session(newValue) }
-
+        focusTerminal(newValue)
     }
 
     private func pageChanged(to newValue: WorkspacePage) {
         if newValue != .terminal, ownsKeyWindow { NSApp.keyWindow?.makeFirstResponder(nil) }
+        if newValue == .terminal, let id = selectedSessionID { focusTerminal(id) }
+    }
+
+    private func focusTerminal(_ id: UUID, attemptsRemaining: Int = 2) {
+        DispatchQueue.main.async {
+            guard page == .terminal, !isSMBTarget, selectedSessionID == id else { return }
+            guard let view = terminalViews.view(for: id), let window = view.window else {
+                guard attemptsRemaining > 0 else { return }
+                focusTerminal(id, attemptsRemaining: attemptsRemaining - 1)
+                return
+            }
+            guard window.firstResponder !== view else { return }
+            guard !terminalViews.focus(id: id, in: window), attemptsRemaining > 0 else { return }
+            focusTerminal(id, attemptsRemaining: attemptsRemaining - 1)
+        }
     }
 
     private func selectSMB(_ profile: SMBMountProfile) {
@@ -633,11 +648,13 @@ struct TerminalWorkspace: View {
         switch newValue {
         case .page(let destination):
             page = destination
+            if destination == .terminal, let id = selectedSessionID { focusTerminal(id) }
         case .session(let id):
             sidebarSelection = .session(id)
             guard sessions.contains(where: { $0.id == id }) else { return }
             selectedSessionID = id
             page = .terminal
+            focusTerminal(id)
         case .host(let id):
             guard let host = hosts.first(where: { $0.id == id }) else { return }
             openHost(host)
@@ -1344,7 +1361,8 @@ struct TerminalWorkspace: View {
                 return TerminalBindingStatus(available: false, generation: live.view.connectionGeneration,
                     reason: "终端没有完成证明钩子")
             }
-            return TerminalBindingStatus(available: true, generation: live.view.connectionGeneration, reason: nil)
+            return TerminalBindingStatus(available: true, generation: live.view.connectionGeneration, reason: nil,
+                remoteDirectory: session.host == nil ? nil : live.view.remoteWorkingDirectory)
         }
         model.terminalCommandRunner = { [terminalViews, session] proposal in
             guard let sessionID else { return nil }
@@ -1473,6 +1491,7 @@ struct TerminalWorkspace: View {
         selectedSessionID = session.id
         page = .terminal
         sidebarSelection = .session(session.id)
+        focusTerminal(session.id)
     }
 
     private var terminalPanes: some View {
@@ -1698,6 +1717,7 @@ struct TerminalWorkspace: View {
             selectedSessionID = existing.id
             page = .terminal
             sidebarSelection = .session(existing.id)
+            focusTerminal(existing.id)
             return
         }
         let session = TerminalSession(host: host, startingDirectory: workingDirectory)
@@ -1705,6 +1725,7 @@ struct TerminalWorkspace: View {
         selectedSessionID = session.id
         page = .terminal
         sidebarSelection = .session(session.id)
+        focusTerminal(session.id)
     }
 
     /// Clicking a saved host connects once and afterwards only switches to the
@@ -1720,6 +1741,7 @@ struct TerminalWorkspace: View {
         selectedSessionID = session.id
         page = .terminal
         sidebarSelection = .session(session.id)
+        focusTerminal(session.id)
     }
 
     private func restartSessionIfConnectionChanged(_ session: TerminalSession, for host: SSHHost) {

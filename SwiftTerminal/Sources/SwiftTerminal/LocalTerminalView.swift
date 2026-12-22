@@ -7,8 +7,28 @@ import SwiftUI
 /// inside the terminal, so the scroller is hidden here. Terminal scrolling
 /// (trackpad, wheel, ⌥PageUp/⌥PageDown) is not affected.
 final class TerminalPaneView: LocalProcessTerminalView {
+    private var cursorPreference: TerminalCursorPreference?
+
+    func applyCursorPreference(_ preference: TerminalCursorPreference) {
+        if preference == .program, cursorPreference == .program { return }
+        cursorPreference = preference
+        getTerminal().setCursorStyle(preference.swiftTermStyle ?? .blinkBlock)
+    }
+
+    override func showCursor(source: Terminal) {
+        super.showCursor(source: source)
+        super.cursorStyleChanged(source: source, newStyle: source.options.cursorStyle)
+    }
+
     let proofBox = TerminalProofBox()
     private(set) var connectionGeneration = UUID()
+    var remoteWorkingDirectory: String? {
+        let prefix = "file://\(connectionGeneration.uuidString.lowercased())"
+        guard let report = getTerminal().hostCurrentDirectory, report.hasPrefix(prefix + "/"),
+              let path = String(report.dropFirst(prefix.count)).removingPercentEncoding,
+              path.utf8.count <= 4096, path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return path
+    }
     private var retainedProcessDelegate: TerminalProcessDelegateProxy?
     private var pendingLaunch: (() -> Void)?
     private var sshProgress: SSHConnectionProgress?
@@ -650,7 +670,7 @@ struct LocalTerminalView: NSViewRepresentable {
     var onExit: ((Int32?) -> Void)? = nil
     var onSSHState: ((SSHConnectionState) -> Void)? = nil
 
-    func makeNSView(context: Context) -> LocalProcessTerminalView {
+    func makeNSView(context: Context) -> TerminalPaneView {
         let terminal = TerminalPaneView(frame: .zero)
         if let stableConnectionGeneration {
             terminal.useConnectionGeneration(stableConnectionGeneration)
@@ -716,12 +736,12 @@ struct LocalTerminalView: NSViewRepresentable {
         return terminal
     }
 
-    func updateNSView(_ nsView: LocalProcessTerminalView, context: Context) {
+    func updateNSView(_ nsView: TerminalPaneView, context: Context) {
         TerminalAppearanceApplier.apply(appearance, to: nsView)
     }
 
-    static func dismantleNSView(_ nsView: LocalProcessTerminalView, coordinator: ()) {
-        (nsView as? TerminalPaneView)?.stopForRemoval()
+    static func dismantleNSView(_ nsView: TerminalPaneView, coordinator: ()) {
+        nsView.stopForRemoval()
     }
 
     /// Per-session file the shell's prompt hook writes the last exit status to.
@@ -799,6 +819,17 @@ final class TerminalViewRegistry {
     func liveTerminal(for id: UUID) -> (view: TerminalPaneView, proofSource: TerminalProofSource)? {
         guard let entry = entries[id], let view = entry.view as? TerminalPaneView, view.process?.running == true else { return nil }
         return (view, entry.proofSource)
+    }
+
+    func view(for id: UUID) -> TerminalPaneView? {
+        entries[id]?.view as? TerminalPaneView
+    }
+
+    @discardableResult
+    func focus(id: UUID, in window: NSWindow) -> Bool {
+        guard let view = view(for: id), view.window === window else { return false }
+        window.initialFirstResponder = view
+        return window.makeFirstResponder(view)
     }
 
     /// Sends Ctrl+L so the running shell clears the screen and scrollback.
@@ -1001,6 +1032,15 @@ enum SSHRemoteLaunch {
         zshPath: String = "/bin/zsh"
     ) -> String {
         let generationID = generation.uuidString.lowercased()
+        let reportDirectory = """
+        case "$PWD" in
+          *[[:cntrl:]]*) printf '\\033]7;unknown\\a' ;;
+          *)
+            __swiftterminal_dir=${PWD//\\%/%25}
+            printf '\\033]7;file://%s%s\\a' "$SWIFTTERMINAL_CONNECTION_GENERATION" "$__swiftterminal_dir"
+            unset __swiftterminal_dir ;;
+        esac
+        """
         if shell == "zsh" {
             // zsh registers hooks through a temporary ZDOTDIR rc file.
             let hooks = """
@@ -1012,6 +1052,7 @@ enum SSHRemoteLaunch {
             __swiftterminal_precmd() {
               local st=$?
               printf '\\e]133;D;%d\\a' "$st"
+              \(reportDirectory)
               PROMPT="${PROMPT#"$__swiftterminal_prompt_start"}"
               PROMPT="${PROMPT%"$__swiftterminal_prompt_end"}"
               PROMPT="${__swiftterminal_prompt_start}${PROMPT}${__swiftterminal_prompt_end}"
@@ -1038,6 +1079,7 @@ enum SSHRemoteLaunch {
         // Marking only PROMPT_COMMAND loses the active origin during that redraw.
         let promptCommand = "__st=$?\nif ! declare -F __swiftterminal_begin >/dev/null; then\n" + TerminalCommandEnvelope.shellHelpers + "\nfi\n" + #"""
         printf '\033]133;D;%d\a' "$__st"
+        \#(reportDirectory)
         __swiftterminal_prompt_start='\[\e]133;A;cl=line\a\]'
         __swiftterminal_prompt_end='\[\e]133;B\a\]'
         PS1="${PS1#"$__swiftterminal_prompt_start"}"

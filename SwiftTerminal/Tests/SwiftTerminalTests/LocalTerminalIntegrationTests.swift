@@ -4,6 +4,33 @@ import Foundation
 import Testing
 @testable import SwiftTerminal
 
+@Test("Vim restores the insert cursor across split PTY reads and appearance updates")
+@MainActor
+func vimCursorRestoresAfterRedraw() throws {
+    let pane = TerminalPaneView(frame: NSRect(x: 0, y: 0, width: 800, height: 500))
+    var appearance = TerminalAppearance()
+    TerminalAppearanceApplier.apply(appearance, to: pane)
+    pane.feed(text: "\u{1b}[?1049h\u{1b}[6 q")
+    let visible = pane.subviews
+    pane.feed(text: "\u{1b}[?25l\u{1b}[24;1H-- INSERT --\u{1b}[1;1H")
+    let caret = try #require(visible.first { $0.superview == nil })
+    caret.layer?.opacity = 0
+    TerminalAppearanceApplier.apply(appearance, to: pane)
+    #expect(caret.superview == nil)
+    pane.feed(text: "abc\u{1b}[?2")
+    pane.feed(text: "5h")
+    #expect(caret.superview === pane)
+    #expect(!caret.isHidden)
+    #expect(caret.layer?.opacity == 1)
+    #expect(pane.getTerminal().options.cursorStyle == .steadyBar)
+    appearance.cursorID = TerminalCursorPreference.steadyBlock.rawValue
+    TerminalAppearanceApplier.apply(appearance, to: pane)
+    #expect(pane.getTerminal().options.cursorStyle == .steadyBlock)
+    appearance.cursorID = TerminalCursorPreference.program.rawValue
+    TerminalAppearanceApplier.apply(appearance, to: pane)
+    #expect(pane.getTerminal().options.cursorStyle == .blinkBlock)
+}
+
 @Test("A multiline command cannot complete before its body finishes, and preserves the real exit status", .enabled(if: ProcessInfo.processInfo.environment["AI_RUN_LOCAL_PTY_TESTS"] == "1"), arguments: [false, true])
 @MainActor
 func terminalDriverWaitsForCommandBody(_ useTitleProof: Bool) async throws {

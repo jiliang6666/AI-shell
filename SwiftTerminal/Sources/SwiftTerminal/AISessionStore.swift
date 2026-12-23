@@ -1163,6 +1163,8 @@ actor AISessionStore {
 
     func fork(sessionID: UUID, throughSequence: Int64) async throws -> AISessionSnapshot {
         let database = try open()
+        let newID = UUID()
+        let now = Date()
         try database.execute("BEGIN IMMEDIATE;")
         do {
             let source = try snapshot(sessionID, in: database)
@@ -1219,8 +1221,6 @@ actor AISessionStore {
             guard openTurns.isEmpty, openCompactions.isEmpty, intents.isSubset(of: results) else {
                 throw AISessionStoreError.invalidArguments
             }
-            let newID = UUID()
-            let now = Date()
             let statement = try database.prepare("""
             INSERT INTO sessions
             (session_id, target_json, title, permission, permission_version,

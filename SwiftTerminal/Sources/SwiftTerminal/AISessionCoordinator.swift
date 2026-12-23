@@ -1,6 +1,24 @@
 import Foundation
 import SwiftUI
 
+private final class LiveBootstrapState: @unchecked Sendable {
+    static let shared = LiveBootstrapState()
+    private let lock = NSLock()
+    private var didBootstrap = false
+
+    var isReady: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didBootstrap
+    }
+
+    func markReady() {
+        lock.lock()
+        defer { lock.unlock() }
+        didBootstrap = true
+    }
+}
+
 @MainActor
 final class AISessionCoordinator: ObservableObject {
     static let shared = AISessionCoordinator()
@@ -18,12 +36,9 @@ final class AISessionCoordinator: ObservableObject {
         self.legacyArchiveURL = legacyArchiveURL
         self.resumeExecutionHistory = resumeExecutionHistory
     }
-    private static let bootstrapStateLock = NSLock()
-    private nonisolated(unsafe) static var liveDidBootstrap = false
+
     nonisolated static var isLiveStoreReady: Bool {
-        bootstrapStateLock.lock()
-        defer { bootstrapStateLock.unlock() }
-        return liveDidBootstrap
+        LiveBootstrapState.shared.isReady
     }
 
     @Published private(set) var records: [ConversationRecord] = []
@@ -78,9 +93,7 @@ final class AISessionCoordinator: ObservableObject {
         await refresh()
         didBootstrap = true
         if self === Self.shared {
-            Self.bootstrapStateLock.lock()
-            Self.liveDidBootstrap = true
-            Self.bootstrapStateLock.unlock()
+            LiveBootstrapState.shared.markReady()
         }
         bootstrapTask = nil
     }

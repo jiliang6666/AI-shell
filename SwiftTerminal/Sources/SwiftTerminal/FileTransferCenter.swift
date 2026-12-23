@@ -182,7 +182,8 @@ final class FileTransferCenter: ObservableObject {
 
     private func trimFinishedJobs() {
         guard jobs.count > maximumJobCount else { return }
-        var remaining = maximumJobCount
+        let unfinished = jobs.filter { !$0.state.isFinished }.count
+        var remaining = max(0, maximumJobCount - unfinished)
         jobs = jobs.filter { job in
             if job.state.isFinished {
                 guard remaining > 0 else { return false }

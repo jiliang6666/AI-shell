@@ -982,3 +982,199 @@ func plainTextChoiceResumesCorrectly() async throws {
     #expect(messages.last?["tool_call_id"] == nil)
     #expect((messages.last?["content"] as? String)?.contains("保留现有配置") == true)
 }
+
+private actor HoldOpenAIHTTPTransport: AIHTTPStreamTransport {
+    private var requests: [URLRequest] = []
+    private var firstStreamStarted = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private let partialSSE: String
+    private let followUpSSE: String
+
+    init(
+        partialSSE: String = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+        followUpSSE: String = "data: {\"choices\":[{\"delta\":{\"content\":\"steered reply\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    ) {
+        self.partialSSE = partialSSE
+        self.followUpSSE = followUpSSE
+    }
+
+    func stream(for request: URLRequest) async throws -> AIHTTPStreamResponse {
+        requests.append(request)
+        if requests.count == 1 {
+            let chunk = partialSSE
+            let bytes = AsyncThrowingStream<UInt8, any Error> { continuation in
+                let task = Task {
+                    for byte in chunk.utf8 { continuation.yield(byte) }
+                    do {
+                        try await Task.sleep(for: .seconds(60))
+                        continuation.finish()
+                    } catch {
+                        continuation.finish(throwing: error)
+                    }
+                }
+                continuation.onTermination = { _ in task.cancel() }
+            }
+            firstStreamStarted = true
+            let pending = waiters
+            waiters.removeAll()
+            pending.forEach { $0.resume() }
+            return AIHTTPStreamResponse(statusCode: 200, headers: ["Content-Type": "text/event-stream"], bytes: bytes)
+        }
+        return httpStreamResponse(status: 200, headers: ["Content-Type": "text/event-stream"], body: followUpSSE)
+    }
+
+    func waitUntilFirstStreamStarted() async {
+        if firstStreamStarted { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func capturedRequests() -> [URLRequest] { requests }
+}
+
+@Test("New input sent while a command runs skips remaining queued tools and guides the next model request")
+@MainActor
+func steeringInputDuringCommandSkipsRemainingTools() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("AISteeringCommand-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let (model, coordinator, transport, _) = try await makeHTTPModel(directory: root, status: 200, retryAfter: nil)
+    defer { model.stop() }
+    #expect(await model.setPermission(.terminalOnly, sessionID: model.conversationID))
+    let generation = UUID()
+    model.terminalBindingProvider = { TerminalBindingStatus(available: true, generation: generation, reason: nil) }
+    var executedCommands: [String] = []
+    model.terminalCommandRunner = { proposal in
+        executedCommands.append(proposal.command)
+        let queued = await model.send("改查内存")
+        #expect(queued)
+        #expect(model.pendingInputs.map(\.content) == ["改查内存"])
+        return ShellCommandResult(output: "first-done", exitCode: 0, timedOut: false)
+    }
+    let firstArgs = String(decoding: try JSONSerialization.data(withJSONObject: ["command": "echo first", "purpose": "第一步"]), as: UTF8.self)
+    let secondArgs = String(decoding: try JSONSerialization.data(withJSONObject: ["command": "echo second", "purpose": "第二步"]), as: UTF8.self)
+    let toolJSON = String(decoding: try JSONSerialization.data(withJSONObject: [
+        "choices": [[
+            "delta": [
+                "tool_calls": [
+                    ["index": 0, "id": "call-1", "type": "function", "function": ["name": "run_command", "arguments": firstArgs]],
+                    ["index": 1, "id": "call-2", "type": "function", "function": ["name": "run_command", "arguments": secondArgs]]
+                ]
+            ],
+            "finish_reason": "tool_calls"
+        ]]
+    ]), as: UTF8.self)
+    await transport.replaceResponses([
+        httpStreamResponse(status: 200, body: "data: \(toolJSON)\n\ndata: [DONE]\n\n"),
+        httpStreamResponse(status: 200, body: "data: {\"choices\":[{\"delta\":{\"content\":\"已按新输入处理\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    ])
+
+    #expect(await model.send("依次运行两步"))
+    await model.waitForCurrentTurnCompletion()
+
+    #expect(executedCommands == ["echo first"])
+    #expect(model.pendingInputs.isEmpty)
+    #expect(model.errorMessage == nil)
+    #expect(model.messages.last?.content == "已按新输入处理")
+    let requests = await transport.capturedRequests()
+    #expect(requests.count == 2)
+    let secondBody = try #require(requests[1].httpBody)
+    let secondJSON = try #require(try JSONSerialization.jsonObject(with: secondBody) as? [String: Any])
+    let sentMessages = try #require(secondJSON["messages"] as? [[String: Any]])
+    #expect(sentMessages.contains { $0["role"] as? String == "user" && $0["content"] as? String == "改查内存" })
+    #expect(sentMessages.contains { $0["role"] as? String == "tool" && $0["tool_call_id"] as? String == "call-2" })
+    let persisted = try await coordinator.store.load(sessionID: model.conversationID)
+    #expect(persisted.messages.contains { $0.role == "user" && $0.content == "改查内存" })
+}
+
+@Test("steerNow interrupts only the active stream and feeds queued guidance immediately")
+@MainActor
+func steerNowInterruptsStreamAndReadsGuidance() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("AISteerNow-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let profileStore = ModelProfileStore(directory: root.appendingPathComponent("profiles", isDirectory: true))
+    let profile = ModelProfile(name: "test", baseURL: "https://model.invalid/v1", model: "test-model", apiKey: "test-key")
+    try profileStore.saveAll([profile], activeID: profile.id)
+    let sessionID = UUID()
+    let terminalID = UUID()
+    let coordinator = AISessionCoordinator(
+        store: AISessionStore(directory: root.appendingPathComponent("sessions", isDirectory: true)),
+        legacyArchiveURL: root.appendingPathComponent("legacy.json"),
+        resumeExecutionHistory: {}
+    )
+    _ = try await coordinator.store.create(
+        sessionID: sessionID,
+        target: AITargetSnapshot(hostID: nil, terminalSessionID: terminalID, workingDirectory: nil, displayName: "本机"),
+        modelProfileID: profile.id
+    )
+    let transport = HoldOpenAIHTTPTransport()
+    let model = TerminalAIModel(
+        terminalSessionID: terminalID,
+        conversationID: sessionID,
+        modelProfileStore: profileStore,
+        sessionCoordinator: coordinator,
+        httpTransport: transport,
+        archiveLoader: { [] },
+        archiveWriter: { _ in }
+    )
+    defer { model.stop() }
+
+    #expect(await model.send("初始任务"))
+    await transport.waitUntilFirstStreamStarted()
+    #expect(await model.send("先停下，只检查磁盘"))
+    #expect(model.canSteerImmediately)
+    model.steerNow()
+    await model.waitForCurrentTurnCompletion()
+
+    let requests = await transport.capturedRequests()
+    #expect(requests.count == 2)
+    let body = try #require(requests[1].httpBody)
+    let json = try #require(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+    let sentMessages = try #require(json["messages"] as? [[String: Any]])
+    #expect(sentMessages.contains { $0["role"] as? String == "user" && $0["content"] as? String == "先停下，只检查磁盘" })
+    #expect(model.pendingInputs.isEmpty)
+    #expect(model.errorMessage == nil)
+    #expect(model.messages.last?.content == "steered reply")
+}
+
+@Test("Stopping a running turn restores unconsumed queued inputs back to the draft")
+@MainActor
+func stoppingRestoresPendingInputsToDraft() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("AISteerStop-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let profileStore = ModelProfileStore(directory: root.appendingPathComponent("profiles", isDirectory: true))
+    let profile = ModelProfile(name: "test", baseURL: "https://model.invalid/v1", model: "test-model", apiKey: "test-key")
+    try profileStore.saveAll([profile], activeID: profile.id)
+    let sessionID = UUID()
+    let terminalID = UUID()
+    let coordinator = AISessionCoordinator(
+        store: AISessionStore(directory: root.appendingPathComponent("sessions", isDirectory: true)),
+        legacyArchiveURL: root.appendingPathComponent("legacy.json"),
+        resumeExecutionHistory: {}
+    )
+    _ = try await coordinator.store.create(
+        sessionID: sessionID,
+        target: AITargetSnapshot(hostID: nil, terminalSessionID: terminalID, workingDirectory: nil, displayName: "本机"),
+        modelProfileID: profile.id
+    )
+    let transport = HoldOpenAIHTTPTransport()
+    let model = TerminalAIModel(
+        terminalSessionID: terminalID,
+        conversationID: sessionID,
+        modelProfileStore: profileStore,
+        sessionCoordinator: coordinator,
+        httpTransport: transport,
+        archiveLoader: { [] },
+        archiveWriter: { _ in }
+    )
+
+    #expect(await model.send("初始任务"))
+    await transport.waitUntilFirstStreamStarted()
+    #expect(await model.send("待恢复的引导"))
+    model.stop()
+    await model.waitForCurrentTurnCompletion()
+
+    #expect(!model.isWorking)
+    #expect(model.pendingInputs.isEmpty)
+    #expect(model.draft == "待恢复的引导")
+}

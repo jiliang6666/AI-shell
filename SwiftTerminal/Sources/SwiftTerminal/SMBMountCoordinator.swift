@@ -99,9 +99,13 @@ enum SMBPathPolicy {
 
     static func prepareDirectory(_ raw: String, fileManager: FileManager = .default) throws -> String {
         let path = try customMountPath(raw)
-        var isDirectory: ObjCBool = false
-        if fileManager.fileExists(atPath: path, isDirectory: &isDirectory) {
-            guard isDirectory.boolValue else {
+        var st = stat()
+        if lstat(path, &st) == 0 {
+            let fileType = st.st_mode & S_IFMT
+            guard fileType != S_IFLNK else {
+                throw SMBMountFailure(message: "“\(path)”是符号链接，不能用于挂载。请选择实际的空文件夹。", recovery: .directory, path: path)
+            }
+            guard fileType == S_IFDIR else {
                 throw SMBMountFailure(message: "“\(path)”是文件，不能用于挂载。请选择可读写的空文件夹。", recovery: .directory, path: path)
             }
         } else {
@@ -227,8 +231,9 @@ enum SMBMountService {
     }
 
     static func fileContext(profile: SMBMountProfile, volume: SMBVolume) -> SMBFileContext {
-        let initialPath = profile.initialSubdirectory.isEmpty ? volume.path
-            : (volume.path as NSString).appendingPathComponent(profile.initialSubdirectory)
+        let candidate = profile.initialSubdirectory.isEmpty ? volume.path
+            : ((volume.path as NSString).appendingPathComponent(profile.initialSubdirectory) as NSString).standardizingPath
+        let initialPath = SMBPathPolicy.contains(candidate, in: volume.path) ? candidate : volume.path
         return SMBFileContext(profileID: profile.id, name: profile.name, volume: volume, root: volume.path, initialPath: initialPath)
     }
 
@@ -275,11 +280,44 @@ enum SMBMountService {
         task.arguments = [actual.path]
         let pipe = Pipe()
         task.standardError = pipe
+        let finished = DispatchSemaphore(value: 0)
+        task.terminationHandler = { _ in finished.signal() }
+        final class DiagnosticBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data = Data()
+            func set(_ value: Data) { lock.lock(); data = value; lock.unlock() }
+            func get() -> Data { lock.lock(); defer { lock.unlock() }; return data }
+        }
+        let diagnosticBox = DiagnosticBox()
+        let drainDone = DispatchGroup()
+        drainDone.enter()
+        let stderrFD = pipe.fileHandleForReading.fileDescriptor
+        DispatchQueue.global(qos: .utility).async {
+            var collected = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while collected.count < 65_536 {
+                let n = Darwin.read(stderrFD, &buffer, min(buffer.count, 65_536 - collected.count))
+                if n > 0 {
+                    collected.append(contentsOf: buffer[..<n])
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+            diagnosticBox.set(collected)
+            drainDone.leave()
+        }
         try task.run()
-        let diagnostic = pipe.fileHandleForReading.readDataToEndOfFile()
-        task.waitUntilExit()
+        if finished.wait(timeout: .now() + 15) == .timedOut {
+            task.terminate()
+            _ = finished.wait(timeout: .now() + 2)
+            throw SMBMountFailure(message: "共享卸载超时，请关闭正在访问该共享的文件或访达窗口后重试。")
+        }
+        _ = drainDone.wait(timeout: .now() + 1)
+        let diagnosticText = String(decoding: diagnosticBox.get(), as: UTF8.self)
         guard task.terminationStatus == 0, !SMBVolume.all().contains(actual) else {
-            let busy = String(decoding: diagnostic, as: UTF8.self).localizedCaseInsensitiveContains("busy")
+            let busy = diagnosticText.localizedCaseInsensitiveContains("busy")
             throw SMBMountFailure(message: busy ? "共享正在使用中。请关闭其中的文件或访达窗口后重试。" : "共享卸载失败，请关闭其中的文件后重试。")
         }
     }
@@ -317,8 +355,11 @@ private final class SMBNativeMountRequest: @unchecked Sendable {
             }
             self.continuation = continuation
             lock.unlock()
-            let options = CFDictionaryCreateMutableCopy(nil, 0, [kNAUIOptionKey as String: kNAUIOptionNoUI] as CFDictionary)!
-            let mountOptions = CFDictionaryCreateMutableCopy(nil, 0, [kNetFSMountAtMountDirKey as String: true] as CFDictionary)!
+            guard let options = CFDictionaryCreateMutableCopy(nil, 0, [kNAUIOptionKey as String: kNAUIOptionNoUI] as CFDictionary),
+                  let mountOptions = CFDictionaryCreateMutableCopy(nil, 0, [kNetFSMountAtMountDirKey as String: true] as CFDictionary) else {
+                finish(.failure(SMBMountFailure(message: "无法创建系统挂载选项。")))
+                return
+            }
             var id: AsyncRequestID?
             let status = NetFSMountURLAsync(url as CFURL, path.map { URL(fileURLWithPath: $0) as CFURL },
                                            profile.username as CFString, profile.password as CFString,
@@ -365,13 +406,30 @@ final class SMBMountCoordinator {
     var busy: Set<UUID> = []
     var failures: [UUID: SMBMountFailure] = [:]
     var refreshGeneration = 0
-    private var operations: [SMBIdentity: Task<[String], Error>] = [:]
+    private var operations: [SMBIdentity: (id: UUID, task: Task<[String], Error>)] = [:]
+    private var busyCounts: [UUID: Int] = [:]
     private var observers: [NSObjectProtocol] = []
     private let snapshot: @Sendable () -> [SMBVolume]
     private let mountAction: @Sendable (SMBMountProfile) async throws -> [String]
     private var operationPaths: [SMBIdentity: String] = [:]
     private var unmounting: Set<SMBIdentity> = []
     private var editors: [UUID: SMBFileContext] = [:]
+
+    private func markBusy(_ id: UUID) {
+        let next = busyCounts[id, default: 0] + 1
+        busyCounts[id] = next
+        busy.insert(id)
+    }
+
+    private func unmarkBusy(_ id: UUID) {
+        let next = busyCounts[id, default: 0] - 1
+        if next <= 0 {
+            busyCounts[id] = nil
+            busy.remove(id)
+        } else {
+            busyCounts[id] = next
+        }
+    }
 
     func beginEditing(token: UUID, context: SMBFileContext) { editors[token] = context }
     func endEditing(token: UUID) { editors[token] = nil }
@@ -402,10 +460,12 @@ final class SMBMountCoordinator {
             failures[profileID] = nil
         }
         volumes = snapshot(); refreshGeneration += 1
+        let expectedGeneration = refreshGeneration
         let hosts = Set(volumes.compactMap { $0.identity?.server })
         guard !hosts.isEmpty else { return }
-        Task {
+        Task { [weak self] in
             await Task.detached { for host in hosts { SMBHostAliases.shared.resolve(host) } }.value
+            guard let self, self.refreshGeneration == expectedGeneration else { return }
             self.volumes = self.snapshot(); self.refreshGeneration += 1
         }
     }
@@ -432,32 +492,38 @@ final class SMBMountCoordinator {
         if let prior = operationPaths[key], prior != requestedPath {
             throw SMBMountFailure(message: "此共享正按另一挂载位置连接，请等待完成后再操作。")
         }
-        busy.insert(profile.id)
+        markBusy(profile.id)
         failures[profile.id] = nil
-        defer { busy.remove(profile.id); refresh() }
-        let task: Task<[String], Error>
-        if let existing = operations[key] { task = existing }
+        defer { unmarkBusy(profile.id); refresh() }
+        let entry: (id: UUID, task: Task<[String], Error>)
+        if let existing = operations[key] { entry = existing }
         else {
             let action = mountAction
-            task = Task { try await action(profile) }
-            operations[key] = task
+            let token = UUID()
+            let task = Task { try await action(profile) }
+            entry = (token, task)
+            operations[key] = entry
             operationPaths[key] = requestedPath
         }
         do {
-            let result = try await task.value
-            operations[key] = nil
-            operationPaths[key] = nil
+            let result = try await entry.task.value
+            if operations[key]?.id == entry.id {
+                operations[key] = nil
+                operationPaths[key] = nil
+            }
             return result
         } catch {
-            operations[key] = nil
-            operationPaths[key] = nil
+            if operations[key]?.id == entry.id {
+                operations[key] = nil
+                operationPaths[key] = nil
+            }
             failures[profile.id] = error as? SMBMountFailure ?? SMBMountFailure(message: error.localizedDescription)
             throw error
         }
     }
 
     func cancel(_ profile: SMBMountProfile) {
-        if let key = try? SMBMountService.identity(for: profile) { operations[key]?.cancel() }
+        if let key = try? SMBMountService.identity(for: profile) { operations[key]?.task.cancel() }
     }
 
     func unmount(_ profile: SMBMountProfile) async throws {
@@ -469,9 +535,9 @@ final class SMBMountCoordinator {
         guard !hasOpenEditor(profile) else { throw SMBMountFailure(message: "此共享仍有打开的文件编辑器，请先保存或关闭，避免丢失修改。") }
         unmounting.insert(key)
         defer { unmounting.remove(key) }
-        busy.insert(profile.id)
+        markBusy(profile.id)
         failures[profile.id] = nil
-        defer { busy.remove(profile.id); refresh() }
+        defer { unmarkBusy(profile.id); refresh() }
         do { try await Task.detached { try SMBMountService.unmount(profile, expected: volume) }.value }
         catch {
             failures[profile.id] = error as? SMBMountFailure ?? SMBMountFailure(message: error.localizedDescription)
@@ -539,7 +605,13 @@ final class SMBHostAliases: @unchecked Sendable {
                 freeaddrinfo(addresses)
             }
         }
-        lock.lock(); values[host] = (Date().addingTimeInterval(result.count > 1 ? 300 : 15), result); lock.unlock()
+        let now = Date()
+        lock.lock()
+        if values.count > 128 {
+            values = values.filter { $0.value.0 > now }
+        }
+        values[host] = (now.addingTimeInterval(result.count > 1 ? 300 : 15), result)
+        lock.unlock()
     }
 }
 

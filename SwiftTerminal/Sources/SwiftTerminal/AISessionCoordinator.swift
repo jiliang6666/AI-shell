@@ -18,6 +18,14 @@ final class AISessionCoordinator: ObservableObject {
         self.legacyArchiveURL = legacyArchiveURL
         self.resumeExecutionHistory = resumeExecutionHistory
     }
+    private static let bootstrapStateLock = NSLock()
+    private nonisolated(unsafe) static var liveDidBootstrap = false
+    nonisolated static var isLiveStoreReady: Bool {
+        bootstrapStateLock.lock()
+        defer { bootstrapStateLock.unlock() }
+        return liveDidBootstrap
+    }
+
     @Published private(set) var records: [ConversationRecord] = []
     @Published private(set) var didBootstrap = false
     @Published private(set) var bootstrapErrorMessage: String?
@@ -57,18 +65,23 @@ final class AISessionCoordinator: ObservableObject {
             }
         } catch {
             bootstrapErrorMessage = error.localizedDescription
-            NSLog("SwiftTerminal: AI session bootstrap failed: %@ \(String(describing: error))")
+            NSLog("SwiftTerminal: AI session bootstrap failed: %@", String(describing: error))
         }
         if !isReadOnly {
             do {
                 _ = try await store.recoverInterruptedSessions()
             } catch {
                 bootstrapErrorMessage = bootstrapErrorMessage ?? error.localizedDescription
-                NSLog("SwiftTerminal: AI session recovery failed: %@ \(String(describing: error))")
+                NSLog("SwiftTerminal: AI session recovery failed: %@", String(describing: error))
             }
         }
         await refresh()
         didBootstrap = true
+        if self === Self.shared {
+            Self.bootstrapStateLock.lock()
+            Self.liveDidBootstrap = true
+            Self.bootstrapStateLock.unlock()
+        }
         bootstrapTask = nil
     }
 

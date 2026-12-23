@@ -46,20 +46,17 @@ enum AIModelMenuOptions {
         let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
         let matching = profiles.filter { profile in
             let host = URL(string: profile.baseURL)?.host ?? "自定义服务"
-            let text = "\(profile.name) \(profile.model) \(host) \(profile.channel.title)"
+            let text = "\(profile.name) \(profile.model) \(host)"
             return terms.allSatisfy { text.localizedCaseInsensitiveContains($0) }
         }
         let grouped = Dictionary(grouping: matching) { profile in
-            profile.channel == .mcode
-                ? "mcode"
-                : (URL(string: profile.baseURL)?.host?.lowercased() ?? "自定义服务")
+            URL(string: profile.baseURL)?.host?.lowercased() ?? "自定义服务"
         }
         return grouped.keys.sorted().map { host in
             let title: String
             switch host {
             case "api.deepseek.com": title = "DeepSeek"
             case "api.openai.com": title = "OpenAI"
-            case "mcode": title = "MiniMax Code"
             default: title = host
             }
             return AIModelMenuGroup(id: host, title: title, profiles: grouped[host] ?? [])

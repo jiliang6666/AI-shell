@@ -267,6 +267,16 @@ struct SSHHostEditor: View {
             error = "请填写主机地址、用户名和 1–65535 之间的端口。"
             return
         }
+        do {
+            _ = try host.validatedConnectionTarget()
+        } catch {
+            self.error = error.localizedDescription
+            return
+        }
+        guard SSHHost.isValidRemoteShell(host.remoteShell) else {
+            error = "远端 shell 名称或路径无效。"
+            return
+        }
         guard SSHHost.isValidJumpHost(host.jumpHost) else {
             error = "跳板主机格式无效。使用 user@host:port，多级跳板用逗号分隔。"
             return

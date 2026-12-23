@@ -10,6 +10,10 @@ final class ComposerTextView: NSTextView {
     var placeholder: String = "" { didSet { needsDisplay = true } }
 
     override func insertNewline(_ sender: Any?) {
+        guard !hasMarkedText() else {
+            super.insertNewline(sender)
+            return
+        }
         let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
         if shift {
             super.insertNewline(sender)
@@ -87,7 +91,7 @@ struct ComposerTextField: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let view = scrollView.documentView as? ComposerTextView else { return }
         context.coordinator.parent = self
-        if view.string != text { view.string = text }
+        if !view.hasMarkedText(), view.string != text { view.string = text }
         view.placeholder = placeholder
         if view.font != font { view.font = font }
         view.onReturn = onSubmit

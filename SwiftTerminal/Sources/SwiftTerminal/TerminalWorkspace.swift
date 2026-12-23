@@ -1386,14 +1386,12 @@ struct TerminalWorkspace: View {
                 timeout: .infinity,
                 requiresSudoPassword: proposal.requiresSudoPassword,
                 sudoPasswordProvider: { [weak model] in
-                    // Prefer the task's sudo password; fall back to the SSH
-                    // connection password — on typical NAS setups sudo and
-                    // login share the same credential.
+                    // Only supply the sudo password explicitly provided for
+                    // this task; never silently disclose the SSH login password.
                     if let task = model?.currentTaskSudoPassword, !task.isEmpty {
                         return task
                     }
-                    guard let host = session.host else { return nil }
-                    return SSHHostStore.load().first(where: { $0.id == host.id })?.password
+                    return nil
                 }
             )
             guard !outcome.unavailable else {
@@ -1572,7 +1570,7 @@ struct TerminalWorkspace: View {
                                 .frame(width: 9, height: geometry.size.height)
                                 .contentShape(Rectangle())
                                 .onHover { hovering in
-                                    if hovering { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                                    if hovering { NSCursor.resizeLeftRight.set() } else { NSCursor.arrow.set() }
                                 }
                                 .gesture(
                                     DragGesture(minimumDistance: 0)

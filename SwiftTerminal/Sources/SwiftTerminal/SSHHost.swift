@@ -3,15 +3,140 @@ import Foundation
 
 enum SSHHostConfigurationError: Error, LocalizedError, Equatable, Sendable {
     case invalidJumpHost
+    case invalidConnectionTarget(String)
     case passwordAskpassUnavailable
 
     var errorDescription: String? {
         switch self {
         case .invalidJumpHost:
             "跳板主机格式无效。使用 user@host:port，多级跳板用逗号分隔。"
+        case .invalidConnectionTarget(let reason):
+            reason
         case .passwordAskpassUnavailable:
             "配置跳板后不会向 SSH 代理提供目标主机保存的密码。"
         }
+    }
+}
+
+/// POSIX-backed helpers for private directories and files, avoiding write-then-chmod
+/// windows and symlink following.
+enum SecureFileIO {
+    static func ensurePrivateDirectory(_ url: URL) throws {
+        let fm = FileManager.default
+        var st = stat()
+        if lstat(url.path, &st) != 0 {
+            try fm.createDirectory(
+                at: url,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            guard lstat(url.path, &st) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else {
+            throw POSIXError(.ENOTDIR)
+        }
+        guard st.st_uid == getuid() else {
+            throw POSIXError(.EACCES)
+        }
+        if (st.st_mode & 0o777) != 0o700 {
+            guard chmod(url.path, 0o700) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+    }
+
+    static func writeAll(_ data: Data, to fd: Int32) throws {
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var written = 0
+            while written < rawBuffer.count {
+                let n = Darwin.write(fd, base.advanced(by: written), rawBuffer.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                written += n
+            }
+        }
+    }
+
+    static func writePrivateFile(_ data: Data, to url: URL, mode: mode_t = S_IRUSR | S_IWUSR) throws {
+        let directory = url.deletingLastPathComponent()
+        try ensurePrivateDirectory(directory)
+        let tempURL = directory.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
+        let fd = tempURL.path.withCString { path in
+            Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        defer {
+            if !closed { _ = Darwin.close(fd) }
+        }
+        do {
+            try writeAll(data, to: fd)
+            _ = Darwin.fchmod(fd, mode)
+            _ = Darwin.fsync(fd)
+            Darwin.close(fd)
+            closed = true
+            let rc = tempURL.path.withCString { src in
+                url.path.withCString { dst in
+                    Darwin.rename(src, dst)
+                }
+            }
+            guard rc == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            if !closed {
+                Darwin.close(fd)
+                closed = true
+            }
+            _ = tempURL.path.withCString { Darwin.unlink($0) }
+            throw error
+        }
+    }
+
+    static func createExclusivePrivateFile(at url: URL, contents: Data, mode: mode_t = S_IRUSR | S_IWUSR) throws {
+        let directory = url.deletingLastPathComponent()
+        try ensurePrivateDirectory(directory)
+        let fd = url.path.withCString { path in
+            Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode)
+        }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
+        do {
+            try writeAll(contents, to: fd)
+            _ = Darwin.fchmod(fd, mode)
+            Darwin.close(fd)
+            closed = true
+        } catch {
+            if !closed { Darwin.close(fd) }
+            _ = url.path.withCString { Darwin.unlink($0) }
+            throw error
+        }
+    }
+
+    static func readRegularFile(at url: URL) -> Data? {
+        let fd = url.path.withCString { path in
+            Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        return try? handle.readToEnd()
+    }
+
+    static func isRegularFile(at path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG
     }
 }
 
@@ -19,6 +144,10 @@ enum SSHHostAddress {
     static func openSSHHost(_ value: String) -> String {
         guard let address = normalizedIPv6Value(value) else { return value }
         return "[\(address)]"
+    }
+
+    static func unbracketedHost(_ value: String) -> String {
+        normalizedIPv6Value(value) ?? value
     }
 
     static func isIPv6Literal(_ value: String) -> Bool {
@@ -149,9 +278,16 @@ struct SSHForwardRule: Codable, Identifiable, Equatable, Sendable {
     }
 
     private static func isSafeToken(_ value: String) -> Bool {
-        !value.isEmpty
-            && !value.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "," })
-            && SSHHostAddress.hasValidIPv6ScopeIfPresent(value)
+        guard !value.isEmpty,
+              !value.hasPrefix("-"),
+              !value.contains(where: { character in
+                  character.isWhitespace || character.isNewline || character == ","
+                      || character.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+              }),
+              SSHHostAddress.hasValidIPv6ScopeIfPresent(value) else {
+            return false
+        }
+        return !value.contains(":") || SSHHostAddress.isIPv6Literal(value)
     }
 
     var isValid: Bool {
@@ -291,6 +427,52 @@ struct SSHHost: Codable, Identifiable, Equatable, Sendable {
         return !hops.isEmpty && hops.allSatisfy { isValidJumpHop(String($0)) }
     }
 
+    func validatedConnectionTarget(bracketIPv6: Bool = false) throws -> String {
+        guard (1...65_535).contains(port) else {
+            throw SSHHostConfigurationError.invalidConnectionTarget("SSH 端口必须在 1–65535 之间。")
+        }
+        guard !username.isEmpty,
+              !username.hasPrefix("-"),
+              !username.contains(where: { character in
+                  character.isWhitespace || character.isNewline || character == "@"
+                      || character.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+              }) else {
+            throw SSHHostConfigurationError.invalidConnectionTarget("SSH 用户名格式无效。")
+        }
+        guard !address.isEmpty,
+              !address.hasPrefix("-"),
+              !address.contains(where: { character in
+                  character.isWhitespace || character.isNewline || character == "@"
+                      || character.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+              }),
+              SSHHostAddress.hasValidIPv6ScopeIfPresent(address) else {
+            throw SSHHostConfigurationError.invalidConnectionTarget("SSH 主机地址格式无效。")
+        }
+        if authentication == .privateKey {
+            let expanded = (privateKeyPath as NSString).expandingTildeInPath
+            guard !expanded.contains(where: { character in
+                character.isNewline || character.unicodeScalars.contains { $0.value < 0x20 || $0.value == 0x7F }
+            }) else {
+                throw SSHHostConfigurationError.invalidConnectionTarget("私钥路径不能包含控制字符或换行符。")
+            }
+        }
+        let formattedHost = bracketIPv6
+            ? SSHHostAddress.openSSHHost(address)
+            : SSHHostAddress.unbracketedHost(address)
+        return "\(username)@\(formattedHost)"
+    }
+
+    static func isValidRemoteShell(_ shell: String) -> Bool {
+        if shell.isEmpty { return true }
+        let allowedNames: Set<String> = ["bash", "zsh", "sh", "fish", "dash", "ash", "ksh", "csh", "tcsh"]
+        if allowedNames.contains(shell) { return true }
+        guard shell.hasPrefix("/"),
+              shell.range(of: #"^/[A-Za-z0-9._/+:-]+$"#, options: .regularExpression) != nil else {
+            return false
+        }
+        return !shell.split(separator: "/").contains("..")
+    }
+
     func proxyJumpArgumentsValidated() throws -> [String] {
         guard Self.isValidJumpHost(trimmedJumpHost) else {
             throw SSHHostConfigurationError.invalidJumpHost
@@ -309,6 +491,7 @@ struct SSHHost: Codable, Identifiable, Equatable, Sendable {
         if userAndHost.count == 2 {
             let username = String(userAndHost[0])
             guard !username.isEmpty,
+                  !username.hasPrefix("-"),
                   username.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-+".contains($0)) }) else {
                 return false
             }
@@ -415,12 +598,12 @@ enum SSHHostStore {
     private static var file: URL { directory.appendingPathComponent("hosts.json") }
 
     static func load() -> [SSHHost] {
-        guard let data = try? Data(contentsOf: file),
+        guard let data = SecureFileIO.readRegularFile(at: file),
               var hosts = try? JSONDecoder().decode([SSHHost].self, from: data) else { return [] }
         var hasLegacyPasswords = false
         for index in hosts.indices where hosts[index].authentication == .password && hosts[index].savePassword {
             let url = credentialFile(for: hosts[index].id)
-            if let credential = try? Data(contentsOf: url) {
+            if let credential = SecureFileIO.readRegularFile(at: url) {
                 hosts[index].password = String(decoding: credential, as: UTF8.self)
             } else if !hosts[index].password.isEmpty {
                 hasLegacyPasswords = true
@@ -431,17 +614,11 @@ enum SSHHostStore {
     }
 
     static func save(_ hosts: [SSHHost]) throws {
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try SecureFileIO.ensurePrivateDirectory(directory)
         for host in hosts {
             let credential = credentialFile(for: host.id)
             if host.authentication == .password && host.savePassword && !host.password.isEmpty {
-                try Data(host.password.utf8).write(to: credential, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credential.path)
+                try SecureFileIO.writePrivateFile(Data(host.password.utf8), to: credential)
             } else {
                 try? FileManager.default.removeItem(at: credential)
             }
@@ -451,8 +628,7 @@ enum SSHHostStore {
             sanitized.password = ""
             return sanitized
         }
-        try JSONEncoder().encode(sanitizedHosts).write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try SecureFileIO.writePrivateFile(JSONEncoder().encode(sanitizedHosts), to: file)
     }
 
     private static func credentialFile(for hostID: UUID) -> URL {
@@ -470,15 +646,30 @@ enum SSHHostStore {
     }
 
     static func ensureAskpassHelper() throws -> URL {
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
+        try SecureFileIO.ensurePrivateDirectory(directory)
         let helper = directory.appendingPathComponent("ssh-askpass")
-        let script = "#!/bin/sh\nexec /bin/cat \"$SWIFTTERMINAL_SSH_PASSWORD_FILE\"\n"
-        try Data(script.utf8).write(to: helper, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
+        let quotedDir = "'" + directory.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let script = """
+        #!/bin/sh
+        set -eu
+        f="${SWIFTTERMINAL_SSH_PASSWORD_FILE:-}"
+        case "$f" in
+          \(quotedDir)/ssh-*.runtime.credential) ;;
+          *) exit 1 ;;
+        esac
+        base="${f#\(quotedDir)/}"
+        case "$base" in
+          */*|..|.) exit 1 ;;
+        esac
+        nl='
+        '
+        case "$f" in
+          *"$nl"*) exit 1 ;;
+        esac
+        [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+        exec /bin/cat -- "$f"
+        """ + "\n"
+        try SecureFileIO.writePrivateFile(Data(script.utf8), to: helper, mode: 0o700)
         return helper
     }
 
@@ -501,13 +692,7 @@ enum SSHHostStore {
             generation: generation,
             processIdentifier: processIdentifier
         )
-        do {
-            try Data(host.password.utf8).write(to: credential, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credential.path)
-        } catch {
-            try? FileManager.default.removeItem(at: credential)
-            throw error
-        }
+        try SecureFileIO.createExclusivePrivateFile(at: credential, contents: Data(host.password.utf8))
         return AskpassConfiguration(
             environment: [
                 "SSH_ASKPASS=\(helper.path)",
@@ -536,9 +721,11 @@ enum SSHHostStore {
         ) else { return }
         let currentProcess = ProcessInfo.processInfo.processIdentifier
         for file in files where file.lastPathComponent.hasSuffix(".runtime.credential") {
+            guard SecureFileIO.isRegularFile(at: file.path) else { continue }
             let stem = String(file.lastPathComponent.dropLast(".runtime.credential".count))
             guard let separator = stem.lastIndex(of: "-"),
                   let processID = pid_t(stem[stem.index(after: separator)...]),
+                  processID > 0,
                   processID != currentProcess else { continue }
             if kill(processID, 0) == -1, errno == ESRCH {
                 try? FileManager.default.removeItem(at: file)

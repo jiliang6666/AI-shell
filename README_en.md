@@ -43,7 +43,7 @@ It adheres to macOS Human Interface Guidelines, avoids unnecessary UI friction, 
 - **Reliable Cursor & Terminal Focus**: Cursors stay visible and retain the active program's shape while SSH sessions or Vim redraw input. Creating, selecting, or reconnecting an SSH tab transfers keyboard focus to that terminal.
 
 ### 2. Guarded AI Operations & Command Driver
-- **Open Model Compatibility**: Supports Chat Completions APIs (OpenAI, DeepSeek, local Ollama / vLLM, and self-hosted endpoints) and local MiniMax Code accounts. MCode streams text through a long-lived `mcode acp` process, can use mcode's built-in local tools, and reuses the MiniMax session within each conversation. The AI panel renders streaming Markdown and code blocks.
+- **Open Model Compatibility**: Supports Chat Completions APIs (OpenAI, DeepSeek, local Ollama / vLLM, and self-hosted endpoints). The AI panel renders streaming Markdown and code blocks.
 - **Clear Model Configuration UI**: The model list in Settings renders as cards with edit and overflow actions pinned to the end of each row; the configuration sheet keeps inputs and dropdowns visually consistent, aligns the label column, and shows guidance next to the related field.
 - **SSH Working Directory Awareness**: The AI follows the latest `cd` directory reported by the bound SSH terminal and prefers it when reading or searching relative paths. When the directory is still unknown, it asks for `pwd` instead of assuming the home directory.
 - **Terminal & File Context Quoting**: Use the "Quote Selection" toolbar action to attach active terminal outputs or file snippets directly into prompt turns with target identity badges.

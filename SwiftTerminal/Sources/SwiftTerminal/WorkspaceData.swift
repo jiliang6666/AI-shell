@@ -61,20 +61,70 @@ struct CommandTemplateResolver {
             parametersByName[name] = parameter
         }
 
-        let expression = try! NSRegularExpression(pattern: #"\{\{([^{}]+)\}\}"#)
-        let source = template as NSString
-        let matches = expression.matches(in: template, range: NSRange(location: 0, length: source.length))
-        var result = template
-        for match in matches.reversed() {
-            let name = source.substring(with: match.range(at: 1))
-            guard let parameter = parametersByName[name] else {
-                return .failure(ResolutionError.unknownParameter(name))
+        let chars = Array(template)
+        var result = ""
+        var index = 0
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+
+        while index < chars.count {
+            let ch = chars[index]
+            if escaped {
+                result.append(ch)
+                escaped = false
+                index += 1
+                continue
             }
-            let value = values[parameter.id] ?? parameter.defaultValue
-            result = (result as NSString).replacingCharacters(in: match.range, with: shellQuoted(value))
-        }
-        guard !result.contains("{{"), !result.contains("}}") else {
-            return .failure(ResolutionError.unresolvedPlaceholder)
+            if !inSingle && ch == "\\" {
+                result.append(ch)
+                escaped = true
+                index += 1
+                continue
+            }
+            if !inDouble && ch == "'" {
+                inSingle.toggle()
+                result.append(ch)
+                index += 1
+                continue
+            }
+            if !inSingle && ch == "\"" {
+                inDouble.toggle()
+                result.append(ch)
+                index += 1
+                continue
+            }
+            if ch == "{", index + 1 < chars.count, chars[index + 1] == "{" {
+                var close = index + 2
+                while close + 1 < chars.count {
+                    if chars[close] == "}", chars[close + 1] == "}" {
+                        break
+                    }
+                    if chars[close] == "{" || chars[close] == "}" {
+                        return .failure(ResolutionError.unresolvedPlaceholder)
+                    }
+                    close += 1
+                }
+                guard close + 1 < chars.count, chars[close] == "}", chars[close + 1] == "}" else {
+                    return .failure(ResolutionError.unresolvedPlaceholder)
+                }
+                if inSingle || inDouble {
+                    return .failure(ResolutionError.placeholderInsideQuotes)
+                }
+                let name = String(chars[(index + 2)..<close])
+                guard !name.isEmpty, let parameter = parametersByName[name] else {
+                    return .failure(ResolutionError.unknownParameter(name))
+                }
+                let value = values[parameter.id] ?? parameter.defaultValue
+                result.append(shellQuoted(value))
+                index = close + 2
+                continue
+            }
+            if ch == "}", index + 1 < chars.count, chars[index + 1] == "}" {
+                return .failure(ResolutionError.unresolvedPlaceholder)
+            }
+            result.append(ch)
+            index += 1
         }
         return .success(result)
     }
@@ -88,6 +138,7 @@ struct CommandTemplateResolver {
         case duplicateParameterName(String)
         case unknownParameter(String)
         case unresolvedPlaceholder
+        case placeholderInsideQuotes
 
         var errorDescription: String? {
             switch self {
@@ -95,6 +146,7 @@ struct CommandTemplateResolver {
             case .duplicateParameterName(let name): return "参数“\(name)”重复定义，请修改后再运行。"
             case .unknownParameter(let name): return "命令使用了未定义的参数“\(name)”，请补充参数定义。"
             case .unresolvedPlaceholder: return "命令中存在未定义的 {{参数名}} 占位符，请补充参数定义。"
+            case .placeholderInsideQuotes: return "请不要把 {{参数名}} 放在单引号或双引号内部；占位符会自动安全转义。"
             }
         }
     }
@@ -203,9 +255,7 @@ enum TerminalSessionStore {
             selectedID: selectedID
         )
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode(state).write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode(state), to: file)
         } catch { NSLog("SwiftTerminal: could not save terminal tabs: %@", String(describing: error)) }
     }
 }
@@ -405,10 +455,7 @@ enum ConversationArchive {
         else { entries.insert(record, at: 0) }
         entries = pruned(entries)
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-            try JSONEncoder().encode(entries).write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode(entries), to: file)
         } catch { NSLog("SwiftTerminal: could not archive conversation: %@", String(describing: error)) }
         notifyChanged()
         Task { await AISessionCoordinator.shared.sync(record) }
@@ -425,8 +472,7 @@ enum ConversationArchive {
               var entries = try? JSONDecoder().decode([ConversationRecord].self, from: data) else { return }
         entries.removeAll { $0.id == id }
         do {
-            try JSONEncoder().encode(entries).write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode(entries), to: file)
         } catch { NSLog("SwiftTerminal: could not delete conversation: %@", String(describing: error)) }
         notifyChanged()
         Task { await AISessionCoordinator.shared.delete(id: id) }
@@ -440,9 +486,7 @@ enum ConversationArchive {
         lock.lock()
         defer { lock.unlock() }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode([ConversationRecord]()).write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode([ConversationRecord]()), to: file)
         } catch { NSLog("SwiftTerminal: could not clear conversations: %@", String(describing: error)) }
         notifyChanged()
         Task { await AISessionCoordinator.shared.clearAll() }
@@ -458,8 +502,7 @@ enum ConversationArchive {
         guard let data = try? Data(contentsOf: file),
               let entries = try? JSONDecoder().decode([ConversationRecord].self, from: data) else { return }
         do {
-            try JSONEncoder().encode(pruned(entries)).write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode(pruned(entries)), to: file)
         } catch { NSLog("SwiftTerminal: could not prune conversations: %@", String(describing: error)) }
         Task { await AISessionCoordinator.shared.pruneExpired() }
     }
@@ -469,7 +512,7 @@ enum ConversationArchive {
     }
 
     private static var newStoreIsReady: Bool {
-        Thread.isMainThread && MainActor.assumeIsolated { AISessionCoordinator.shared.didBootstrap }
+        AISessionCoordinator.isLiveStoreReady
     }
 
     /// The lock above is not recursive, so observers are notified on the next
@@ -518,9 +561,7 @@ enum ExecutionHistoryStore {
         entries.insert(record, at: 0)
         entries = pruned(entries)
         do {
-            try prepareDirectory(for: destination)
-            try JSONEncoder().encode(entries).write(to: destination, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode(entries), to: destination)
         } catch { NSLog("SwiftTerminal: could not save execution history: %@", String(describing: error)) }
     }
 
@@ -528,9 +569,7 @@ enum ExecutionHistoryStore {
         lock.lock()
         defer { lock.unlock() }
         do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try JSONEncoder().encode([ExecutionRecord]()).write(to: file, options: .atomic)
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode([ExecutionRecord]()), to: file)
         } catch { NSLog("SwiftTerminal: could not clear execution history: %@", String(describing: error)) }
     }
 
@@ -655,20 +694,20 @@ enum WorkspaceDataStore {
     }
 
     static func save(_ value: WorkspaceData) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try SecureFileIO.ensurePrivateDirectory(directory)
         if FileManager.default.fileExists(atPath: file.path) {
             let previous = try Data(contentsOf: file)
-            guard (try? JSONDecoder().decode(WorkspaceData.self, from: previous)) != nil else {
+            guard var decoded = try? JSONDecoder().decode(WorkspaceData.self, from: previous) else {
                 throw SMBMountFailure(message: "工作区资料损坏，原文件已保留。请恢复备份后再保存，避免丢失连接资料。")
             }
             let backup = directory.appendingPathComponent("workspace-data.before-smb-v2.json")
             if !FileManager.default.fileExists(atPath: backup.path) {
-                try previous.write(to: backup, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
+                for index in decoded.smbProfiles.indices {
+                    decoded.smbProfiles[index].password = ""
+                }
+                try SecureFileIO.writePrivateFile(JSONEncoder().encode(decoded), to: backup)
             }
         }
-        try JSONEncoder().encode(value).write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try SecureFileIO.writePrivateFile(JSONEncoder().encode(value), to: file)
     }
 }

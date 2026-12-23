@@ -34,7 +34,7 @@ struct MCPServerConfiguration: Codable, Identifiable, Equatable, Sendable {
             .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
             .map { "\($0.key)=\($0.value)" }
             .joined(separator: "\u{1E}")
-        return ([trimmedCommand] + arguments).joined(separator: "\u{1F}") + "\u{1D}" + environmentText
+        return ([String(isEnabled), trimmedCommand] + arguments).joined(separator: "\u{1F}") + "\u{1D}" + environmentText
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -93,15 +93,8 @@ enum MCPServerStore {
     }
 
     static func save(_ servers: [MCPServerConfiguration]) throws {
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         let data = try JSONEncoder().encode(servers)
-        try data.write(to: file, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        try SecureFileIO.writePrivateFile(data, to: file)
     }
 }
 

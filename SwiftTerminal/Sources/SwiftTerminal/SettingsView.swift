@@ -260,7 +260,7 @@ struct SettingsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("模型名称、接入方式、API 地址、模型名和 API Key 保存在当前用户的本机 SQLite 数据库中。可先保存配置，稍后补齐模型名和 API Key；未完成的配置不能用于对话。MiniMax Code 渠道只需要模型名，登录状态由本机 mcode 管理。")
+                    Text("模型名称、API 地址、模型名和 API Key 保存在当前用户的本机 SQLite 数据库中。可先保存配置，稍后补齐模型名和 API Key；未完成的配置不能用于对话。")
                     Text("API Key 不会包含在应用安装包中。")
                     Button("刷新列表") { reloadProfiles() }
                         .controlSize(.small)
@@ -476,9 +476,6 @@ private struct ModelProfileEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var profile: ModelProfile
     @State private var contextCapacityText: String
-    @State private var mcodeRegion = MCodeAccountSetup.Region.china
-    @State private var mcodeSetupMessage: String?
-    @State private var isOpeningMCodeSetup = false
     @State private var error: String?
     let onSave: (ModelProfile) -> String?
 
@@ -497,11 +494,6 @@ private struct ModelProfileEditorSheet: View {
             footer
         }
         .frame(width: 560)
-        .onChange(of: profile.channel) { _, channel in
-            if channel == .mcode, profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                profile.model = ModelProfile.mcodeDefaultModel
-            }
-        }
     }
 
     private var header: some View {
@@ -514,7 +506,7 @@ private struct ModelProfileEditorSheet: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("模型配置")
                     .font(.headline)
-                Text(profile.channel.title)
+                Text("OpenAI 兼容")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -532,55 +524,18 @@ private struct ModelProfileEditorSheet: View {
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.large)
                 }
-                fieldRow("接入方式") {
+                fieldRow("API 地址") {
                     VStack(alignment: .leading, spacing: 6) {
-                        Picker("接入方式", selection: $profile.channel) {
-                            ForEach(ModelChannel.allCases) { channel in
-                                Text(channel.title).tag(channel)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .controlSize(.large)
-                        helper(profile.channel.summary)
-                    }
-                }
-                if profile.channel == .mcode {
-                    fieldRow("账号地区") {
-                        Picker("账号地区", selection: $mcodeRegion) {
-                            ForEach(MCodeAccountSetup.Region.allCases) { region in
-                                Text(region.title).tag(region)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .controlSize(.large)
-                    }
-                    fieldRow("账号登录") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Button("安装或登录 MiniMax Code") { openMCodeSetup() }
-                                    .disabled(isOpeningMCodeSetup)
-                                if isOpeningMCodeSetup { ProgressView().controlSize(.small) }
-                            }
-                            helper(mcodeSetupMessage ?? "首次使用会打开终端，安装官方命令行工具并在浏览器授权。已有登录可以直接保存并测试连接。")
-                        }
-                    }
-                } else {
-                    fieldRow("API 地址") {
                         TextField("API 地址", text: $profile.baseURL, prompt: Text("https://api.example.com/v1"))
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.large)
+                        helper("通过 HTTP 调用 Chat Completions 或兼容接口，支持流式回复和栈桥的终端工具。")
                     }
                 }
                 fieldRow("模型名") {
-                    TextField(
-                        "模型名",
-                        text: $profile.model,
-                        prompt: Text(profile.channel == .mcode ? "例如 MiniMax-M3.1-Flash" : "例如 deepseek-chat")
-                    )
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.large)
+                    TextField("模型名", text: $profile.model, prompt: Text("例如 deepseek-chat"))
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
                 }
                 fieldRow("上下文容量") {
                     TextField("上下文容量", text: $contextCapacityText, prompt: Text("例如 1m、256k；留空表示未知"))
@@ -588,12 +543,10 @@ private struct ModelProfileEditorSheet: View {
                         .controlSize(.large)
                         .accessibilityLabel("模型上下文容量")
                 }
-                if profile.channel == .openAICompatible {
-                    fieldRow("API Key") {
-                        SecureField("API Key", text: $profile.apiKey, prompt: Text("稍后也可以填写"))
-                            .textFieldStyle(.roundedBorder)
-                            .controlSize(.large)
-                    }
+                fieldRow("API Key") {
+                    SecureField("API Key", text: $profile.apiKey, prompt: Text("稍后也可以填写"))
+                        .textFieldStyle(.roundedBorder)
+                        .controlSize(.large)
                 }
             }
             .padding(20)
@@ -643,22 +596,12 @@ private struct ModelProfileEditorSheet: View {
         profile.name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
         profile.model = profile.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !profile.name.isEmpty else { error = "请填写配置名称。"; return }
-        switch profile.channel {
-        case .openAICompatible:
-            profile.baseURL = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let components = URLComponents(string: profile.baseURL),
-                  ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
-                  !(components.host ?? "").isEmpty else {
-                error = "请输入有效的 HTTP 或 HTTPS API 地址。"
-                return
-            }
-        case .mcode:
-            do {
-                profile.model = try MCodeModel.normalized(profile.model)
-            } catch {
-                self.error = error.localizedDescription
-                return
-            }
+        profile.baseURL = profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: profile.baseURL),
+              ["http", "https"].contains(components.scheme?.lowercased() ?? ""),
+              !(components.host ?? "").isEmpty else {
+            error = "请输入有效的 HTTP 或 HTTPS API 地址。"
+            return
         }
         do {
             profile.contextWindow = try ModelContextCapacity.parse(contextCapacityText)
@@ -670,19 +613,6 @@ private struct ModelProfileEditorSheet: View {
             error = saveError
         } else {
             dismiss()
-        }
-    }
-
-    private func openMCodeSetup() {
-        isOpeningMCodeSetup = true
-        Task { @MainActor in
-            defer { isOpeningMCodeSetup = false }
-            do {
-                try await MCodeAccountSetup.open(region: mcodeRegion)
-                mcodeSetupMessage = "已打开终端。首次安装完成后会打开浏览器；授权成功后返回这里保存并测试连接。"
-            } catch {
-                mcodeSetupMessage = error.localizedDescription
-            }
         }
     }
 }

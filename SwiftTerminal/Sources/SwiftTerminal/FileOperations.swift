@@ -42,6 +42,9 @@ enum FileNamePolicy {
         guard !name.contains("/") && !name.contains("\0") else {
             throw FileOperationError.invalidName("名称不能包含“/”。")
         }
+        guard !name.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw FileOperationError.invalidName("名称不能包含控制字符。")
+        }
         guard name != "." && name != ".." else {
             throw FileOperationError.invalidName("“.”和“..”不是有效名称。")
         }
@@ -88,7 +91,8 @@ enum LocalFileOperations {
     }
 
     static func move(_ path: String, to destination: String, fileManager: FileManager = .default) throws {
-        guard !fileManager.fileExists(atPath: destination) else {
+        var st = stat()
+        guard lstat(destination, &st) != 0 else {
             throw FileOperationError.invalidName("目标名称已存在。")
         }
         try fileManager.moveItem(atPath: path, toPath: destination)
@@ -97,11 +101,11 @@ enum LocalFileOperations {
     /// Only empty directories are removed, matching what `sftp`/`rmdir` can do
     /// on a remote host. Refusing a recursive delete keeps the two targets honest.
     static func remove(_ path: String, fileManager: FileManager = .default) throws {
-        var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: path, isDirectory: &isDirectory) else {
+        var st = stat()
+        guard lstat(path, &st) == 0 else {
             throw FileOperationError.notFound("找不到 \(path)。")
         }
-        if isDirectory.boolValue {
+        if (st.st_mode & S_IFMT) == S_IFDIR {
             let contents = try fileManager.contentsOfDirectory(atPath: path)
             guard contents.isEmpty else {
                 throw FileOperationError.notEmptyDirectory("目录不是空的，请先删除其中的内容。")
@@ -165,14 +169,21 @@ enum LocalFileOperations {
         fileManager: FileManager,
         chunkHandler: (() throws -> Void)?,
         metadataHandler: (@Sendable () throws -> Void)?,
-        removeItem: (@Sendable (String) throws -> Void)?
+        removeItem: (@Sendable (String) throws -> Void)?,
+        depth: Int = 0
     ) throws {
+        guard depth <= 64 else {
+            throw FileOperationError.unsupported("目录层级过深，已停止复制。")
+        }
         var destinationCreated = false
         do {
             try Task.checkCancellation()
-            let sourceAttributes = try fileManager.attributesOfItem(atPath: source)
-            let type = sourceAttributes[.type] as? FileAttributeType
-            if type == .typeSymbolicLink {
+            var sourceStat = stat()
+            guard lstat(source, &sourceStat) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT)
+            }
+            let fileType = sourceStat.st_mode & S_IFMT
+            if fileType == S_IFLNK {
                 let linkDestination = try fileManager.destinationOfSymbolicLink(atPath: source)
                 try Task.checkCancellation()
                 try fileManager.createSymbolicLink(atPath: destination, withDestinationPath: linkDestination)
@@ -180,10 +191,10 @@ enum LocalFileOperations {
                 try Task.checkCancellation()
                 return
             }
-            guard type == .typeRegular || type == .typeDirectory else {
+            guard fileType == S_IFREG || fileType == S_IFDIR else {
                 throw FileOperationError.unsupported("不支持复制此类文件：\(source)")
             }
-            if type == .typeDirectory {
+            if fileType == S_IFDIR {
                 try fileManager.createDirectory(atPath: destination, withIntermediateDirectories: false)
                 destinationCreated = true
                 for name in try fileManager.contentsOfDirectory(atPath: source) {
@@ -194,31 +205,47 @@ enum LocalFileOperations {
                         fileManager: fileManager,
                         chunkHandler: chunkHandler,
                         metadataHandler: metadataHandler,
-                        removeItem: removeItem
+                        removeItem: removeItem,
+                        depth: depth + 1
                     )
                 }
             } else {
-                let input = try FileHandle(forReadingFrom: URL(fileURLWithPath: source))
-                defer { try? input.close() }
-                guard fileManager.createFile(atPath: destination, contents: nil) else {
-                    throw FileOperationError.unsupported("无法创建目标文件。")
+                let inputFD = source.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+                guard inputFD >= 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                var inputClosed = false
+                defer { if !inputClosed { _ = Darwin.close(inputFD) } }
+                var openedStat = stat()
+                guard fstat(inputFD, &openedStat) == 0, (openedStat.st_mode & S_IFMT) == S_IFREG else {
+                    throw FileOperationError.unsupported("不支持复制此类文件：\(source)")
+                }
+                let input = FileHandle(fileDescriptor: inputFD, closeOnDealloc: false)
+
+                let outputFD = destination.withCString {
+                    Darwin.open($0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
+                }
+                guard outputFD >= 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
                 destinationCreated = true
-                let output = try FileHandle(forWritingTo: URL(fileURLWithPath: destination))
-                defer { try? output.close() }
+                var outputClosed = false
+                defer { if !outputClosed { _ = Darwin.close(outputFD) } }
                 while true {
                     try Task.checkCancellation()
                     let chunk = try input.read(upToCount: 1_048_576) ?? Data()
                     guard !chunk.isEmpty else { break }
-                    try output.write(contentsOf: chunk)
+                    try SecureFileIO.writeAll(chunk, to: outputFD)
                     try chunkHandler?()
                 }
-                try output.close()
-                try input.close()
+                Darwin.close(outputFD)
+                outputClosed = true
+                Darwin.close(inputFD)
+                inputClosed = true
             }
             try metadataHandler?()
             try Task.checkCancellation()
-            let flags = copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC)
+            let flags = copyfile_flags_t(COPYFILE_METADATA | COPYFILE_NOFOLLOW_SRC | COPYFILE_NOFOLLOW_DST)
             guard copyfile(source, destination, nil, flags) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
@@ -241,11 +268,13 @@ enum LocalFileOperations {
     ) throws -> String {
         let trimmed = directory.isEmpty ? "." : directory
         var isDirectory: ObjCBool = false
-        guard fileManager.fileExists(atPath: trimmed, isDirectory: &isDirectory) else {
+        guard fileManager.fileExists(atPath: trimmed, isDirectory: &isDirectory), isDirectory.boolValue else {
             throw FileOperationError.notFound("找不到目录 \(trimmed)。")
         }
         let resolved = FileNamePolicy.uniqueName(for: name) { candidate in
-            fileManager.fileExists(atPath: (trimmed as NSString).appendingPathComponent(candidate))
+            var st = stat()
+            let candidatePath = (trimmed as NSString).appendingPathComponent(candidate)
+            return lstat(candidatePath, &st) == 0
         }
         return (trimmed as NSString).appendingPathComponent(resolved)
     }
@@ -279,8 +308,11 @@ enum SFTPService {
             let columns = line.split(maxSplits: 8, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
             guard columns.count == 9 else { return nil }
             // `sftp ls -la <absolute-path>` echoes the full path in the name
-            // column; the visibility policy needs the bare file name.
-            let fullName = String(columns[8])
+            // column; symlinks include " -> target", so strip that before taking the name.
+            var fullName = String(columns[8])
+            if line.first == "l", let arrow = fullName.range(of: " -> ") {
+                fullName = String(fullName[..<arrow.lowerBound])
+            }
             let name = (fullName as NSString).lastPathComponent
             guard name != ".", name != ".." else { return nil }
             let size = Int64(columns[4])
@@ -290,11 +322,21 @@ enum SFTPService {
 
     static func read(host: SSHHost, path: String) async throws -> String {
         let resolved = try await resolve(host: host, path: path)
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftTerminal-\(UUID().uuidString).preview")
-        defer { try? FileManager.default.removeItem(at: local) }
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SwiftTerminal-sftp-\(UUID().uuidString)", isDirectory: true)
+        try SecureFileIO.ensurePrivateDirectory(tempDir)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let local = tempDir.appendingPathComponent("preview")
+        try SecureFileIO.createExclusivePrivateFile(at: local, contents: Data())
         _ = try await run(host: host, commands: "get \(quote(resolved)) \(quote(local.path))\nquit\n")
-        let data = try Data(contentsOf: local)
-        return String(decoding: data.prefix(1_000_000), as: UTF8.self)
+        let fd = local.path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) }
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { Darwin.close(fd) }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        let data = try handle.read(upToCount: 1_000_000) ?? Data()
+        return String(decoding: data, as: UTF8.self)
     }
 
     static func makeDirectory(host: SSHHost, path: String) async throws {
@@ -304,10 +346,12 @@ enum SFTPService {
 
     static func writeText(_ text: String, host: SSHHost, path: String) async throws {
         let resolved = try await resolve(host: host, path: path)
-        let local = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftTerminal-\(UUID().uuidString).upload")
-        defer { try? FileManager.default.removeItem(at: local) }
-        try Data(text.utf8).write(to: local, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: local.path)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SwiftTerminal-sftp-\(UUID().uuidString)", isDirectory: true)
+        try SecureFileIO.ensurePrivateDirectory(tempDir)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let local = tempDir.appendingPathComponent("upload")
+        try SecureFileIO.createExclusivePrivateFile(at: local, contents: Data(text.utf8))
         _ = try await run(host: host, commands: "put \(quote(local.path)) \(quote(resolved))\nquit\n")
     }
 
@@ -348,11 +392,12 @@ enum SFTPService {
         try validateCommandPath(path)
         guard path == "~" || path.hasPrefix("~/") else { return path }
         let output = cleanedOutput(try await run(host: host, commands: "pwd\nquit\n"))
+        let prefix = "Remote working directory:"
         let home = output.split(whereSeparator: \.isNewline)
             .compactMap { line -> String? in
-                let text = String(line)
-                guard let range = text.range(of: "Remote working directory:") else { return nil }
-                let value = text[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                let text = line.trimmingCharacters(in: .whitespaces)
+                guard text.hasPrefix(prefix) else { return nil }
+                let value = text.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
                 return value.isEmpty ? nil : value
             }
             .last
@@ -367,6 +412,9 @@ enum SFTPService {
     static func validateCommandPath(_ path: String) throws {
         guard !path.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) else {
             throw FileOperationError.invalidName("SFTP 路径不能包含换行符。")
+        }
+        guard !path.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            throw FileOperationError.invalidName("SFTP 路径不能包含控制字符。")
         }
     }
 
@@ -395,6 +443,7 @@ enum SFTPService {
     }
 
     static func connectionArguments(for host: SSHHost) throws -> [String] {
+        let target = try host.validatedConnectionTarget(bracketIPv6: true)
         var arguments = ["-P", String(host.port), "-oStrictHostKeyChecking=yes", "-oConnectTimeout=15"]
         arguments += try host.proxyJumpArgumentsValidated()
         switch host.authentication {
@@ -409,7 +458,8 @@ enum SFTPService {
         case .agent:
             arguments += ["-oPreferredAuthentications=publickey"]
         }
-        arguments.append("\(host.username)@\(host.address)")
+        arguments.append("--")
+        arguments.append(target)
         return arguments
     }
 
@@ -436,28 +486,22 @@ enum SFTPService {
             task.standardOutput = output
             task.standardError = output
             var transientCredential: URL?
+            defer { if let transientCredential { SSHHostStore.deleteRuntimePasswordFile(transientCredential) } }
             var askpassEnvironment: [String: String] = [:]
             if SSHHostStore.canUseAutomaticAskpass(for: host) {
-                let helper = try SSHHostStore.ensureAskpassHelper()
-                let credential = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("SwiftTerminal-\(UUID().uuidString).askpass")
-                try Data(host.password.utf8).write(to: credential, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credential.path)
-                transientCredential = credential
-                askpassEnvironment = [
-                    "SSH_ASKPASS": helper.path,
-                    "SSH_ASKPASS_REQUIRE": "force",
-                    "DISPLAY": "SwiftTerminal",
-                    "SWIFTTERMINAL_SSH_PASSWORD_FILE": credential.path
-                ]
+                let askpass = try SSHHostStore.runtimeAskpassConfiguration(for: host, generation: UUID())
+                transientCredential = askpass.credentialFile
+                for entry in askpass.environment {
+                    guard let separator = entry.firstIndex(of: "=") else { continue }
+                    askpassEnvironment[String(entry[..<separator])] = String(entry[entry.index(after: separator)...])
+                }
             }
             task.environment = connectionEnvironment(for: host, askpassEnvironment: askpassEnvironment)
-            defer { if let transientCredential { try? FileManager.default.removeItem(at: transientCredential) } }
             try state.start()
-            DispatchQueue.global().asyncAfter(deadline: .now() + 180) {
-                state.timeoutIfRunning()
-            }
-            input.fileHandleForWriting.write(Data(commands.utf8))
+            let timeoutItem = DispatchWorkItem { state.timeoutIfRunning() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: timeoutItem)
+            defer { timeoutItem.cancel() }
+            try? input.fileHandleForWriting.write(contentsOf: Data(commands.utf8))
             try? input.fileHandleForWriting.close()
             let data = output.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()

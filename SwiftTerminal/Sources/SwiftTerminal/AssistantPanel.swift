@@ -309,13 +309,15 @@ struct AssistantPanel: View {
                     .foregroundStyle(.orange)
             }
 
+            pendingInputsBanner
+
             VStack(alignment: .leading, spacing: 12) {
                 if !model.isWaitingForUser {
                     ComposerTextField(
                         text: $model.draft,
-                        placeholder: "输入任务，或 / 调用指令…",
+                        placeholder: model.isWorking ? "继续输入以引导 AI（当前步骤结束后读取）…" : "输入任务，或 / 调用指令…",
                         font: NSFont.monospacedSystemFont(ofSize: 13, weight: .regular),
-                        disabled: model.isSubmitting || model.isWorking || model.isWaitingForUser,
+                        disabled: model.isWaitingForUser,
                         onSubmit: send
                     )
                     .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -371,6 +373,17 @@ struct AssistantPanel: View {
                 Spacer(minLength: 3)
                 modelSelector
 
+                if !model.isWaitingForUser {
+                    Button(action: send) {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 24))
+                            .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.5))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canSend)
+                    .help(model.isWorking ? "加入待读取引导，AI 会在下一步优先读取" : "发送给模型服务")
+                }
+
                 if model.isWorking || model.isWaitingForUser {
                     Button {
                         model.stop()
@@ -381,15 +394,6 @@ struct AssistantPanel: View {
                     }
                     .buttonStyle(.plain)
                     .help("停止生成并保留已收到的内容")
-                } else {
-                    Button(action: send) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 24))
-                            .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.5))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .help("发送给模型服务")
                 }
                 }
             }
@@ -450,15 +454,77 @@ struct AssistantPanel: View {
         .disabled(!model.canSelectModel)
     }
 
+    @ViewBuilder
+    private var pendingInputsBanner: some View {
+        if !model.pendingInputs.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.turn.down.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                    Text("待 AI 读取（\(model.pendingInputs.count)）")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if model.canSteerImmediately {
+                        Button("立即引导") {
+                            model.steerNow()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("中断当前流式回复，立即让 AI 读取这些新输入")
+                    } else if model.isExecutingTool {
+                        Text("当前操作完成后读取")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                ForEach(model.pendingInputs) { item in
+                    HStack(alignment: .top, spacing: 6) {
+                        Text(item.content)
+                            .font(.system(size: 11))
+                            .lineLimit(2)
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Button {
+                            model.restorePendingInputToDraft(id: item.id)
+                        } label: {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("撤回并放回输入框")
+                        Button {
+                            model.removePendingInput(id: item.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("移除这条待读取输入")
+                    }
+                }
+            }
+            .padding(8)
+            .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 1)
+            }
+        }
+    }
+
     private var canSend: Bool {
         !model.isWaitingForUser
-            && !model.isWorking
-            && !model.isSubmitting
+            && (model.isWorking || !model.isSubmitting)
             && (!model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || quote != nil)
     }
 
     private func send() {
-        let value = model.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDraft = model.draft
+        let value = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         if AISlashCommandParser.isCandidate(value) {
             guard quote == nil else {
                 model.errorMessage = "先移除引用，再运行本地指令。"
@@ -466,7 +532,9 @@ struct AssistantPanel: View {
             }
             switch AISlashCommandParser.parse(value) {
             case .success(let command):
-                dispatch(command) { model.draft = "" }
+                dispatch(command) {
+                    if model.draft == rawDraft { model.draft = "" }
+                }
             case .failure(let error):
                 model.errorMessage = error == .unknownCommand ? "未知指令：\(value)" : "指令参数无效。"
             }
@@ -482,8 +550,8 @@ struct AssistantPanel: View {
         Task {
             let accepted = await model.send(message)
             if accepted {
-                model.draft = ""
-                quote = nil
+                if model.draft == rawDraft { model.draft = "" }
+                if let attached, quote?.id == attached.id { quote = nil }
             }
         }
     }
@@ -718,9 +786,6 @@ private struct ModelSettingsSheet: View {
     @State private var testingConnection = false
     @State private var saving = false
     @State private var connectionResult: String?
-    @State private var mcodeRegion = MCodeAccountSetup.Region.china
-    @State private var mcodeSetupMessage: String?
-    @State private var isOpeningMCodeSetup = false
 
     init(model: TerminalAIModel) {
         self.model = model
@@ -732,7 +797,7 @@ private struct ModelSettingsSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("模型 API")
                 .font(.system(size: 17, weight: .semibold))
-            Text("支持 OpenAI Chat Completions、兼容接口和本机 MiniMax Code 账号。HTTP 渠道可填服务根地址或完整的 `/chat/completions` 地址；MCode 渠道可调用 mcode 自带的本机工具，不接入栈桥的终端工具与权限卡。")
+            Text("支持 OpenAI Chat Completions 和兼容接口。可填服务根地址或完整的 `/chat/completions` 地址。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
@@ -761,45 +826,12 @@ private struct ModelSettingsSheet: View {
                 LabeledContent("配置名称") {
                     TextField("例如 DeepSeek", text: $profile.name).textFieldStyle(.roundedBorder)
                 }
-                LabeledContent("接入方式") {
-                    Picker("接入方式", selection: $profile.channel) {
-                        ForEach(ModelChannel.allCases) { channel in
-                            Text(channel.title).tag(channel)
-                        }
-                    }
-                    .labelsHidden()
-                }
-                Text(profile.channel.summary)
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
-                if profile.channel == .mcode {
-                    LabeledContent("账号地区") {
-                        Picker("账号地区", selection: $mcodeRegion) {
-                            ForEach(MCodeAccountSetup.Region.allCases) { region in
-                                Text(region.title).tag(region)
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    HStack(spacing: 8) {
-                        Button("安装或登录 MiniMax Code") { openMCodeSetup() }
-                            .disabled(isOpeningMCodeSetup)
-                        if isOpeningMCodeSetup { ProgressView().controlSize(.small) }
-                    }
-                    Text(mcodeSetupMessage ?? "首次使用会打开终端，安装官方命令行工具并在浏览器授权。已有登录可以直接保存并测试连接。")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                } else {
-                    LabeledContent("Base URL") {
-                        TextField("https://api.example.com/v1", text: $profile.baseURL)
-                            .textFieldStyle(.roundedBorder)
-                    }
+                LabeledContent("Base URL") {
+                    TextField("https://api.example.com/v1", text: $profile.baseURL)
+                        .textFieldStyle(.roundedBorder)
                 }
                 LabeledContent("模型名") {
-                    TextField(
-                        profile.channel == .mcode ? "MiniMax-M3.1-Flash" : "model-id",
-                        text: $profile.model
-                    )
+                    TextField("model-id", text: $profile.model)
                         .textFieldStyle(.roundedBorder)
                 }
                 LabeledContent("上下文容量") {
@@ -810,11 +842,9 @@ private struct ModelSettingsSheet: View {
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("模型上下文容量")
                 }
-                if profile.channel == .openAICompatible {
-                    LabeledContent("API Key") {
-                        SecureField("sk-…", text: $profile.apiKey)
-                            .textFieldStyle(.roundedBorder)
-                    }
+                LabeledContent("API Key") {
+                    SecureField("sk-…", text: $profile.apiKey)
+                        .textFieldStyle(.roundedBorder)
                 }
             }
 
@@ -853,15 +883,9 @@ private struct ModelSettingsSheet: View {
                         defer { saving = false }
                         do {
                             guard profiles.contains(where: { $0.id == profile.id }) else { throw ModelSettingsError.missingProfile }
-                            guard !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            guard !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                  !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                                 throw ModelSettingsError.missingNameOrAddress
-                            }
-                            if profile.channel == .openAICompatible {
-                                guard !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                                    throw ModelSettingsError.missingNameOrAddress
-                                }
-                            } else {
-                                profile.model = try MCodeModel.normalized(profile.model)
                             }
                             let updated = try profiles.map { value -> ModelProfile in
                                 var candidate = value.id == profile.id ? profile : value
@@ -892,11 +916,6 @@ private struct ModelSettingsSheet: View {
         }
         .padding(20)
         .frame(width: 520)
-        .onChange(of: profile.channel) { _, channel in
-            if channel == .mcode, profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                profile.model = ModelProfile.mcodeDefaultModel
-            }
-        }
         .confirmationDialog("删除这套模型配置？", isPresented: $pendingProfileDelete, titleVisibility: .visible) {
             Button("删除配置", role: .destructive) {
                 guard profiles.count > 1 else { return }
@@ -910,27 +929,8 @@ private struct ModelSettingsSheet: View {
     }
 
     private var canSave: Bool {
-        let name = profile.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { return false }
-        switch profile.channel {
-        case .openAICompatible:
-            return !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        case .mcode:
-            return !profile.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-    }
-
-    private func openMCodeSetup() {
-        isOpeningMCodeSetup = true
-        Task { @MainActor in
-            defer { isOpeningMCodeSetup = false }
-            do {
-                try await MCodeAccountSetup.open(region: mcodeRegion)
-                mcodeSetupMessage = "已打开终端。首次安装完成后会打开浏览器；授权成功后返回这里保存并测试连接。"
-            } catch {
-                mcodeSetupMessage = error.localizedDescription
-            }
-        }
+        !profile.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !profile.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -940,7 +940,7 @@ private enum ModelSettingsError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingProfile: "模型配置已移除，请选择或新建配置。"
-        case .missingNameOrAddress: "请填写模型配置名称和 API 地址；MCode 渠道请填写模型名。"
+        case .missingNameOrAddress: "请填写模型配置名称和 API 地址。"
         }
     }
 }

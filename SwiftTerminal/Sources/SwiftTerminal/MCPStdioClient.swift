@@ -180,9 +180,14 @@ actor MCPStdioClient {
                 "version": .string(Self.appVersion)
             ])
         ])
-        _ = try await request("initialize", params: params, timeout: startupTimeoutSeconds)
-        try sendNotification("notifications/initialized")
-        initialized = true
+        do {
+            _ = try await request("initialize", params: params, timeout: startupTimeoutSeconds)
+            try sendNotification("notifications/initialized")
+            initialized = true
+        } catch {
+            shutdownTransport(transportID: transportID, pendingError: error)
+            throw error
+        }
     }
 
     func listTools() async throws -> [MCPToolInfo] {
@@ -215,6 +220,8 @@ actor MCPStdioClient {
     /// before the handler is installed stays buffered in the pipe. An
     /// `AsyncStream` keeps the chunks ordered for the line splitter.
     private func installReaders(stdout: FileHandle, stderr: FileHandle, transportID: UUID) {
+        let maxStdoutLineBytes = 16 * 1024 * 1024
+        let maxStderrLineBytes = 256 * 1024
         let (stdoutStream, stdoutContinuation) = AsyncStream<Data>.makeStream()
         self.stdoutContinuation = stdoutContinuation
         stdout.readabilityHandler = { handle in
@@ -228,17 +235,26 @@ actor MCPStdioClient {
         }
         readerTask = Task.detached(priority: .userInitiated) { [weak self] in
             var buffer = Data()
+            var overflowed = false
             for await chunk in stdoutStream {
                 buffer.append(chunk)
                 while let newline = buffer.firstIndex(of: 0x0A) {
                     let lineData = buffer[buffer.startIndex..<newline]
                     buffer.removeSubrange(buffer.startIndex...newline)
+                    if overflowed {
+                        overflowed = false
+                        continue
+                    }
                     if let line = String(data: lineData, encoding: .utf8) {
                         await self?.receive(line: line, transportID: transportID)
                     }
                 }
+                if buffer.count > maxStdoutLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    overflowed = true
+                }
             }
-            if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
+            if !overflowed, !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
                 await self?.receive(line: line, transportID: transportID)
             }
             await self?.transportClosed(
@@ -261,17 +277,26 @@ actor MCPStdioClient {
         }
         stderrTask = Task.detached(priority: .utility) { [weak self] in
             var buffer = Data()
+            var dropping = false
             for await chunk in stderrStream {
                 buffer.append(chunk)
                 while let newline = buffer.firstIndex(of: 0x0A) {
                     let lineData = buffer[buffer.startIndex..<newline]
                     buffer.removeSubrange(buffer.startIndex...newline)
+                    if dropping {
+                        dropping = false
+                        continue
+                    }
                     if let line = String(data: lineData, encoding: .utf8) {
                         await self?.appendStderr(line, transportID: transportID)
                     }
                 }
+                if buffer.count > maxStderrLineBytes {
+                    buffer.removeAll(keepingCapacity: false)
+                    dropping = true
+                }
             }
-            if !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
+            if !dropping, !buffer.isEmpty, let line = String(data: buffer, encoding: .utf8) {
                 await self?.appendStderr(line, transportID: transportID)
             }
         }
@@ -305,6 +330,7 @@ actor MCPStdioClient {
         shutdown()
         guard let closingProcess, closingProcess.isRunning else { return true }
         guard terminationSignal?.wait(timeout: .now() + timeout) == .success else {
+            guard closingProcess.isRunning else { return true }
             kill(closingProcess.processIdentifier, SIGKILL)
             return terminationSignal?.wait(timeout: .now() + 0.5) == .success
         }

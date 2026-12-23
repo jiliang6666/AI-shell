@@ -30,15 +30,7 @@ struct QuickCommandStore: Sendable {
             // list when a caller has recovered from a failed load.
             _ = try JSONDecoder().decode([QuickCommand].self, from: Data(contentsOf: fileURL))
         }
-        let directory = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        try JSONEncoder().encode(commands).write(to: fileURL, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try SecureFileIO.writePrivateFile(JSONEncoder().encode(commands), to: fileURL)
     }
 }
 

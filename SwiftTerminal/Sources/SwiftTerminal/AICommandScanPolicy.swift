@@ -141,7 +141,10 @@ enum AICommandScanPolicy {
             )))
             let nestedScans = scans(in: commandArguments, depth: nestedDepth)
             return nestedScans.isEmpty ? [] : [unresolvedScan(tool: "xargs")]
-        case "command", "exec", "nohup", "time", "nice", "ionice", "stdbuf", "setsid", "sshpass":
+        case "eval":
+            guard !arguments.isEmpty else { return [] }
+            return scans(in: arguments.joined(separator: " "), depth: nestedDepth)
+        case "command", "builtin", "exec", "nohup", "time", "nice", "ionice", "stdbuf", "setsid", "sshpass":
             if command == "command", arguments.contains("-v") || arguments.contains("-V") {
                 return []
             }
@@ -811,12 +814,14 @@ enum AICommandScanPolicy {
         var substitutions: [String] = []
         var quote: Character?
         var escaped = false
+        var wordStarted = false
         var index = 0
 
         while index < characters.count {
             let character = characters[index]
             if escaped {
                 escaped = false
+                wordStarted = true
                 index += 1
                 continue
             }
@@ -847,22 +852,36 @@ enum AICommandScanPolicy {
                 index += 1
                 continue
             }
+            if character == "#" && !wordStarted {
+                while index < characters.count && characters[index] != "\n" && characters[index] != "\r" {
+                    index += 1
+                }
+                continue
+            }
             if character == "\\" {
                 escaped = true
+                wordStarted = true
                 index += 1
             } else if character == "'" || character == "\"" {
                 quote = character
+                wordStarted = true
                 index += 1
             } else if character == "$",
                       characters.indices.contains(index + 1), characters[index + 1] == "(",
                       let substitution = commandSubstitution(in: characters, openingIndex: index + 1) {
                 substitutions.append(substitution.body)
+                wordStarted = true
                 index = substitution.endIndex + 1
             } else if character == "`",
                       let substitution = backtickSubstitution(in: characters, openingIndex: index) {
                 substitutions.append(substitution.body)
+                wordStarted = true
                 index = substitution.endIndex + 1
+            } else if character.isWhitespace || character == ";" || character == "|" || character == "&" || character == "(" || character == ")" {
+                wordStarted = false
+                index += 1
             } else {
+                wordStarted = true
                 index += 1
             }
         }
@@ -876,12 +895,35 @@ enum AICommandScanPolicy {
         var depth = 1
         var quote: Character?
         var escaped = false
+        var word = ""
+        var inCaseDepth = 0
+        var awaitingCaseIn = false
+        var awaitingCasePatternEnd = false
         var index = openingIndex + 1
+
+        func finishWord() {
+            guard !word.isEmpty else { return }
+            let token = word
+            word = ""
+            if token == "case" {
+                awaitingCaseIn = true
+            } else if awaitingCaseIn && token == "in" {
+                awaitingCaseIn = false
+                inCaseDepth += 1
+                awaitingCasePatternEnd = true
+            } else if inCaseDepth > 0 && token == "esac" {
+                inCaseDepth -= 1
+                awaitingCasePatternEnd = false
+            } else if inCaseDepth > 0 && token == ";;" {
+                awaitingCasePatternEnd = true
+            }
+        }
 
         while index < characters.count {
             let character = characters[index]
             if escaped {
                 escaped = false
+                word.append(character)
                 index += 1
                 continue
             }
@@ -894,25 +936,59 @@ enum AICommandScanPolicy {
                           characters.indices.contains(index + 1), characters[index + 1] == "(" {
                     depth += 1
                     index += 1
+                } else if activeQuote == "\"", character == "`",
+                          let nested = backtickSubstitution(in: characters, openingIndex: index) {
+                    index = nested.endIndex
                 }
                 index += 1
                 continue
             }
+            if character == "#" && word.isEmpty {
+                while index < characters.count && characters[index] != "\n" && characters[index] != "\r" {
+                    index += 1
+                }
+                continue
+            }
             if character == "\\" {
                 escaped = true
+                word.append(character)
             } else if character == "'" || character == "\"" {
                 quote = character
+                word.append(character)
+            } else if character == "`",
+                      let nested = backtickSubstitution(in: characters, openingIndex: index) {
+                word.append(character)
+                index = nested.endIndex
             } else if character == "$",
                       characters.indices.contains(index + 1), characters[index + 1] == "(" {
+                finishWord()
                 depth += 1
                 index += 1
             } else if character == "(" {
-                depth += 1
-            } else if character == ")" {
-                depth -= 1
-                if depth == 0 {
-                    return (String(characters[(openingIndex + 1)..<index]), index)
+                finishWord()
+                if !awaitingCasePatternEnd {
+                    depth += 1
                 }
+            } else if character == ")" {
+                finishWord()
+                if awaitingCasePatternEnd {
+                    awaitingCasePatternEnd = false
+                } else {
+                    depth -= 1
+                    if depth == 0 {
+                        return (String(characters[(openingIndex + 1)..<index]), index)
+                    }
+                }
+            } else if character.isWhitespace {
+                finishWord()
+            } else if character == ";", characters.indices.contains(index + 1), characters[index + 1] == ";" {
+                finishWord()
+                if inCaseDepth > 0 { awaitingCasePatternEnd = true }
+                index += 1
+            } else if character == ";" || character == "|" || character == "&" {
+                finishWord()
+            } else {
+                word.append(character)
             }
             index += 1
         }
@@ -924,10 +1000,17 @@ enum AICommandScanPolicy {
         openingIndex: Int
     ) -> (body: String, endIndex: Int)? {
         var escaped = false
+        var body = ""
         var index = openingIndex + 1
         while index < characters.count {
             let character = characters[index]
             if escaped {
+                if character == "`" || character == "$" || character == "\\" {
+                    body.append(character)
+                } else {
+                    body.append("\\")
+                    body.append(character)
+                }
                 escaped = false
                 index += 1
                 continue
@@ -938,8 +1021,9 @@ enum AICommandScanPolicy {
                 continue
             }
             if character == "`" {
-                return (String(characters[(openingIndex + 1)..<index]), index)
+                return (body, index)
             }
+            body.append(character)
             index += 1
         }
         return nil
@@ -953,7 +1037,7 @@ enum AICommandScanPolicy {
         [
             "ssh", "sudo", "doas", "timeout", "sh", "bash", "zsh", "dash", "ksh", "fish",
             "env", "xargs", "command", "exec", "nohup", "time", "nice", "ionice", "stdbuf",
-            "setsid", "sshpass",
+            "setsid", "sshpass", "eval", "builtin", "source", ".",
         ].contains(command)
     }
 
@@ -975,7 +1059,7 @@ enum AICommandScanPolicy {
                 skipTarget = false
                 continue
             }
-            if let range = word.range(of: #"^\d*(?:>>?|<<?)"#, options: .regularExpression) {
+            if let range = word.range(of: #"^(?:&>>?|(?:\d*(?:<<<|<<-|>>?|<<?)))"#, options: .regularExpression) {
                 skipTarget = range.upperBound == word.endIndex
                 continue
             }
@@ -986,7 +1070,7 @@ enum AICommandScanPolicy {
 
     private static func firstCommandIndex(in words: [String]) -> Int? {
         var index = 0
-        let controlWords: Set<String> = ["if", "then", "else", "elif", "while", "until", "do", "!"]
+        let controlWords: Set<String> = ["if", "then", "else", "elif", "while", "until", "do", "!", "{", "coproc"]
         while index < words.count {
             let word = words[index].lowercased()
             if controlWords.contains(word) || isAssignment(words[index]) {
@@ -1002,13 +1086,40 @@ enum AICommandScanPolicy {
         guard let separator = word.firstIndex(of: "="), separator != word.startIndex else {
             return false
         }
-        return word[..<separator].allSatisfy {
+        var lhs = word[..<separator]
+        if lhs.last == "+" {
+            lhs = lhs.dropLast()
+        }
+        guard let first = lhs.first, first.isLetter || first == "_" else {
+            return false
+        }
+        return lhs.allSatisfy {
             $0.isLetter || $0.isNumber || $0 == "_"
         }
     }
 
     private static func basename(_ command: String) -> String {
         command.split(separator: "/").last.map(String.init) ?? command
+    }
+
+    private static func optionConsumesNextArgument(
+        _ argument: String,
+        optionsWithValues: Set<String>
+    ) -> Bool {
+        let optionName = String(argument.split(separator: "=", maxSplits: 1).first ?? "")
+        if argument.hasPrefix("--") {
+            return optionsWithValues.contains(optionName) && !argument.contains("=")
+        }
+        guard argument.hasPrefix("-"), argument.count > 1 else { return false }
+        let shortChars = Array(argument.dropFirst())
+        for offset in shortChars.indices {
+            let flag = "-\(shortChars[offset])"
+            if optionsWithValues.contains(flag) {
+                // If no value is glued to the flag in this cluster, the next argv word is the value.
+                return offset == shortChars.count - 1
+            }
+        }
+        return false
     }
 
     private static func wrapperCommandIndex(
@@ -1024,8 +1135,7 @@ enum AICommandScanPolicy {
             if !argument.hasPrefix("-") || argument == "-" {
                 return index
             }
-            let optionName = String(argument.split(separator: "=", maxSplits: 1).first ?? "")
-            if optionsWithValues.contains(optionName), !argument.contains("=") {
+            if optionConsumesNextArgument(argument, optionsWithValues: optionsWithValues) {
                 index += 2
             } else {
                 index += 1
@@ -1043,9 +1153,8 @@ enum AICommandScanPolicy {
                 index += 1
                 break
             }
-            guard argument.hasPrefix("-") else { break }
-            let optionName = String(argument.split(separator: "=", maxSplits: 1).first ?? "")
-            if optionValues.contains(optionName), !argument.contains("=") {
+            guard argument.hasPrefix("-"), argument != "-" else { break }
+            if optionConsumesNextArgument(argument, optionsWithValues: optionValues) {
                 index += 2
             } else {
                 index += 1
@@ -1056,18 +1165,42 @@ enum AICommandScanPolicy {
     }
 
     private static func shellCommand(_ arguments: [String]) -> String? {
-        for index in arguments.indices {
+        var index = 0
+        var sawCommandFlag = false
+        while index < arguments.count {
             let argument = arguments[index]
-            let isCommandOption = argument == "-c" ||
-                argument == "--command" ||
-                argument.hasPrefix("--command=") ||
-                (argument.hasPrefix("-") && !argument.hasPrefix("--") && argument.dropFirst().contains("c"))
-            guard isCommandOption else { continue }
+            if argument == "--" {
+                index += 1
+                break
+            }
+            if sawCommandFlag {
+                return argument
+            }
+            guard argument.hasPrefix("-"), argument != "-" else {
+                // Positional script name reached before `-c`.
+                return nil
+            }
             if argument.hasPrefix("--command=") {
                 return String(argument.dropFirst("--command=".count))
             }
-            guard arguments.indices.contains(index + 1) else { return nil }
-            return arguments[index + 1]
+            if argument == "--command" {
+                sawCommandFlag = true
+                index += 1
+                continue
+            }
+            if argument == "-c" || (!argument.hasPrefix("--") && argument.dropFirst().contains("c")) {
+                sawCommandFlag = true
+                index += 1
+                continue
+            }
+            if argument == "-o" || argument == "-O" || argument == "--rcfile" || argument == "--init-file" {
+                index += 2
+                continue
+            }
+            index += 1
+        }
+        if sawCommandFlag, index < arguments.count {
+            return arguments[index]
         }
         return nil
     }
@@ -1086,9 +1219,8 @@ enum AICommandScanPolicy {
                 index += 1
                 break
             }
-            guard argument.hasPrefix("-") else { break }
-            let optionName = String(argument.split(separator: "=", maxSplits: 1).first ?? "")
-            if optionsWithValues.contains(optionName), !argument.contains("=") {
+            guard argument.hasPrefix("-"), argument != "-" else { break }
+            if optionConsumesNextArgument(argument, optionsWithValues: optionsWithValues) {
                 index += 2
             } else {
                 index += 1

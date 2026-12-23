@@ -72,6 +72,8 @@ final class MCPManager: ObservableObject {
     private var descriptorIndex: [String: MCPToolDescriptor] = [:]
     private var didLoad = false
     private var isRefreshing = false
+    private var needsAnotherRefresh = false
+    private var pendingRefreshTask: Task<Void, Never>?
 
     var enabledDescriptors: [MCPToolDescriptor] { descriptors }
 
@@ -104,12 +106,22 @@ final class MCPManager: ObservableObject {
     }
 
     func refreshAll() async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
-        for server in servers {
-            await refresh(serverID: server.id)
+        if isRefreshing {
+            needsAnotherRefresh = true
+            return
         }
+        isRefreshing = true
+        defer {
+            isRefreshing = false
+            needsAnotherRefresh = false
+        }
+        repeat {
+            needsAnotherRefresh = false
+            let snapshot = servers
+            for server in snapshot {
+                await refresh(serverID: server.id)
+            }
+        } while needsAnotherRefresh
     }
 
     func refresh(serverID: UUID) async {
@@ -129,14 +141,18 @@ final class MCPManager: ObservableObject {
         phases[serverID] = .connecting
         do {
             let tools = try await MCPConnectionPool.shared.tools(for: server)
-            guard servers.first(where: { $0.id == serverID })?.transportSignature == server.transportSignature else {
+            guard let current = servers.first(where: { $0.id == serverID }),
+                  current.isEnabled,
+                  current.transportSignature == server.transportSignature else {
                 return
             }
             toolsByServer[serverID] = tools
             phases[serverID] = .ready(toolCount: tools.count)
             lastError = nil
         } catch {
-            guard servers.first(where: { $0.id == serverID })?.transportSignature == server.transportSignature else {
+            guard let current = servers.first(where: { $0.id == serverID }),
+                  current.isEnabled,
+                  current.transportSignature == server.transportSignature else {
                 return
             }
             toolsByServer[serverID] = []
@@ -148,6 +164,8 @@ final class MCPManager: ObservableObject {
     func replaceAll(_ updated: [MCPServerConfiguration]) async throws {
         let previous = servers
         try MCPServerStore.save(updated)
+        pendingRefreshTask?.cancel()
+        pendingRefreshTask = nil
         servers = updated
         lastError = nil
         let ids = Set(updated.map(\.id))
@@ -163,9 +181,11 @@ final class MCPManager: ObservableObject {
             await MCPConnectionPool.shared.reset(serverID: old.id)
         }
         rebuildDescriptors()
-        Task {
+        pendingRefreshTask = Task { [weak self] in
+            guard let self else { return }
             for server in updated where server.isEnabled {
-                await refresh(serverID: server.id)
+                guard !Task.isCancelled else { return }
+                await self.refresh(serverID: server.id)
             }
         }
     }

@@ -88,46 +88,42 @@ func modelProfileStoreReplacesDeletedProfiles() throws {
     #expect(database.range(of: Data(removed.apiKey.utf8)) == nil)
 }
 
-@Test("Keyed MCode profiles migrate to direct API profiles that use the app agent")
-func modelProfileStoreMigratesKeyedMCodeProfiles() throws {
-    let sandbox = makeSandbox("MCodeDirectMigration")
+@Test("Legacy databases with a channel column remain readable and migrate keyed profiles")
+func modelProfileStoreReadsLegacyChannelSchema() throws {
+    let sandbox = makeSandbox("LegacyChannelSchema")
     defer { try? FileManager.default.removeItem(at: sandbox) }
-    let store = ModelProfileStore(directory: sandbox)
-    let keyed = ModelProfile(
-        name: "MiniMax",
-        baseURL: "https://api.minimax.cn/v1",
-        model: "minimax/MiniMax-M3.1-Flash",
-        apiKey: "sk-cp-fixture-not-a-real-secret",
-        channel: .mcode
-    )
-    let cliOnly = ModelProfile(
-        name: "MCode CLI",
-        baseURL: "",
-        model: "MiniMax-M3.1-Flash",
-        apiKey: "",
-        channel: .mcode
-    )
-    try store.saveAll([keyed, cliOnly], activeID: keyed.id)
-
+    try FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
     let databaseURL = sandbox.appendingPathComponent("model-library.sqlite3")
     var database: OpaquePointer?
     #expect(sqlite3_open(databaseURL.path, &database) == SQLITE_OK)
     defer { if database != nil { sqlite3_close(database) } }
-    #expect(sqlite3_exec(database, "PRAGMA user_version = 3;", nil, nil, nil) == SQLITE_OK)
+    let keyedID = UUID()
+    let cliOnlyID = UUID()
+    let sql = """
+    CREATE TABLE model_profiles (id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, api_key TEXT NOT NULL, context_window INTEGER, channel TEXT NOT NULL DEFAULT 'openai_compatible');
+    CREATE TABLE model_library_settings (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+    INSERT INTO model_profiles VALUES ('\(keyedID.uuidString)', 'MiniMax', 'https://api.minimax.cn/v1', 'minimax/MiniMax-M3.1-Flash', 'sk-cp-fixture-not-a-real-secret', NULL, 'mcode');
+    INSERT INTO model_profiles VALUES ('\(cliOnlyID.uuidString)', 'Legacy CLI', '', 'MiniMax-M3.1-Flash', '', NULL, 'mcode');
+    INSERT INTO model_library_settings VALUES ('active_profile_id', '\(keyedID.uuidString)');
+    PRAGMA user_version = 3;
+    """
+    #expect(sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK)
     sqlite3_close(database)
     database = nil
 
+    let store = ModelProfileStore(directory: sandbox)
     let migrated = try store.loadAll()
-    let direct = try #require(migrated.first { $0.id == keyed.id })
-    #expect(direct.channel == .openAICompatible)
+    let direct = try #require(migrated.first { $0.id == keyedID })
     #expect(direct.baseURL == "https://api.minimax.cn/v1")
     #expect(direct.model == "MiniMax-M3.1-Flash")
     #expect(direct.apiKey == "sk-cp-fixture-not-a-real-secret")
     #expect(direct.isConfigured)
 
-    let untouched = try #require(migrated.first { $0.id == cliOnly.id })
-    #expect(untouched.channel == .mcode)
-    #expect(untouched.model == "MiniMax-M3.1-Flash")
+    let incomplete = try #require(migrated.first { $0.id == cliOnlyID })
+    #expect(!incomplete.isConfigured)
+
+    try store.saveAll([direct], activeID: direct.id)
+    #expect(try store.loadAll() == [direct])
 }
 
 @Test("Command parameters are shell-escaped as individual arguments")

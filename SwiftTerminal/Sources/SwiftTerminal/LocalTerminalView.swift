@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftTerm
 import SwiftUI
 
@@ -34,10 +35,10 @@ final class TerminalPaneView: LocalProcessTerminalView {
     private var sshProgress: SSHConnectionProgress?
     private var sshStateChanged: ((SSHConnectionState) -> Void)?
     private var sshPreparation: Task<Void, Never>?
-    private var sshRuntimeCredentialFile: URL?
+    private nonisolated(unsafe) var sshRuntimeCredentialFile: URL?
     private(set) var processExitRevision = 0
     private(set) var ptyDataRevision = 0
-    private var activationObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var activationObserver: NSObjectProtocol?
     private var aiAutomationDispatched = false
     private var aiCancellationInterruptSent = false
     private var activeAIrunID: UUID?
@@ -65,6 +66,8 @@ final class TerminalPaneView: LocalProcessTerminalView {
         extraOptions: [String] = [],
         resumableSessionName: String? = nil
     ) {
+        sshPreparation?.cancel()
+        sshPreparation = nil
         cleanupSSHRuntimeCredential()
         sshProgress = SSHConnectionProgress(generation: connectionGeneration, expectsReadyMarker: ["bash", "zsh"].contains(host.remoteShell))
         sshStateChanged = onState
@@ -72,20 +75,14 @@ final class TerminalPaneView: LocalProcessTerminalView {
         let generation = connectionGeneration
         var options = extraOptions
         #if DEBUG
-        let logDirectory = URL(fileURLWithPath: "/private/tmp/SwiftTerminal-SSHDiagnostics", isDirectory: true)
+        let logDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SwiftTerminal-SSHDiagnostics-\(getuid())", isDirectory: true)
         let logFile = logDirectory.appendingPathComponent("\(ProcessInfo.processInfo.processIdentifier)-\(generation.uuidString).log")
         do {
-            try FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true,
-                                                    attributes: [.posixPermissions: 0o700])
-            guard FileManager.default.createFile(atPath: logFile.path, contents: nil,
-                                                  attributes: [.posixPermissions: 0o600]) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
+            try SecureFileIO.ensurePrivateDirectory(logDirectory)
+            try SecureFileIO.createExclusivePrivateFile(at: logFile, contents: Data())
             let eventsFile = logFile.deletingPathExtension().appendingPathExtension("events.log")
-            guard FileManager.default.createFile(atPath: eventsFile.path, contents: nil,
-                                                  attributes: [.posixPermissions: 0o600]) else {
-                throw CocoaError(.fileWriteUnknown)
-            }
+            try SecureFileIO.createExclusivePrivateFile(at: eventsFile, contents: Data())
             sshDiagnosticEvents = try FileHandle(forWritingTo: eventsFile)
             options += ["-vvv", "-E", logFile.path]
             recordSSHDiagnostic("prepared sshLog=\(logFile.lastPathComponent)")
@@ -155,8 +152,25 @@ final class TerminalPaneView: LocalProcessTerminalView {
         sshPreparation = nil
         pendingLaunch = nil
         cleanupSSHRuntimeCredential()
+        if let observer = activationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            activationObserver = nil
+        }
+        #if DEBUG
+        try? sshDiagnosticEvents?.close()
+        sshDiagnosticEvents = nil
+        #endif
         sshStateChanged = nil
         if process?.running == true { terminate() }
+    }
+
+    deinit {
+        if let observer = activationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let credential = sshRuntimeCredentialFile {
+            SSHHostStore.deleteRuntimePasswordFile(credential)
+        }
     }
 
     private func cleanupSSHRuntimeCredential() {
@@ -501,14 +515,19 @@ final class TerminalPaneView: LocalProcessTerminalView {
         super.viewDidMoveToWindow()
         hideScroller()
         startPendingProcessIfReady()
-        if window != nil, activationObserver == nil {
-            activationObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didBecomeActiveNotification, object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self, self.window != nil else { return }
-                self.reassertAppearanceOnActive()
+        if window != nil {
+            if activationObserver == nil {
+                activationObserver = NotificationCenter.default.addObserver(
+                    forName: NSApplication.didBecomeActiveNotification, object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self, self.window != nil else { return }
+                    self.reassertAppearanceOnActive()
+                }
             }
+        } else if let observer = activationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            activationObserver = nil
         }
     }
 
@@ -992,6 +1011,10 @@ enum SSHRemoteLaunch {
                 if let ruleArguments = rule.arguments { arguments += ruleArguments }
             }
         }
+        let target = try host.validatedConnectionTarget(bracketIPv6: false)
+        guard SSHHost.isValidRemoteShell(host.remoteShell) else {
+            throw SSHHostConfigurationError.invalidConnectionTarget("远端 shell 名称或路径无效。")
+        }
         var environment: [String] = []
         var runtimeCredentialFile: URL?
         if host.authentication == .password {
@@ -1004,7 +1027,8 @@ enum SSHRemoteLaunch {
         } else if host.authentication == .privateKey {
             arguments += ["-i", (host.privateKeyPath as NSString).expandingTildeInPath]
         }
-            arguments.append("\(host.username)@\(host.address)")
+        arguments.append("--")
+        arguments.append(target)
 
         switch host.remoteShell {
         case "bash", "zsh":
@@ -1017,7 +1041,7 @@ enum SSHRemoteLaunch {
                 proofSource: .title(generation: generation), runtimeCredentialFile: runtimeCredentialFile)
         default:
             if !host.remoteShell.isEmpty {
-                arguments.append("exec \(host.remoteShell)")
+                arguments.append("exec \(singleQuoted(host.remoteShell))")
             }
             return Plan(arguments: arguments, environment: environment,
                 proofSource: .unavailable(generation: generation), runtimeCredentialFile: runtimeCredentialFile)
@@ -1063,13 +1087,13 @@ enum SSHRemoteLaunch {
             """
             let encoded = Data(hooks.utf8).base64EncodedString()
             let quotedZshPath = singleQuoted(zshPath)
+            let bootstrap = "__d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; trap 'rm -rf \"$__d\"' EXIT; trap 'rm -rf \"$__d\"; exit 129' HUP; trap 'rm -rf \"$__d\"; exit 130' INT; trap 'rm -rf \"$__d\"; exit 143' TERM; if ! printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; then exit 127; fi; ZDOTDIR=\"$__d\" \(quotedZshPath) -i; __st=$?; exit $__st"
             if let resumableSessionName {
                 let name = singleQuoted(resumableSessionName)
-                let bootstrap = "__d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; if ! printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; then rm -rf \"$__d\"; exit 127; fi; ZDOTDIR=\"$__d\" \(quotedZshPath) -i; __st=$?; rm -rf \"$__d\"; exit $__st"
                 let tmuxCommand = "/bin/sh -c \(singleQuoted(bootstrap))"
-                return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)'; if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s \(name) \(singleQuoted(tmuxCommand)); fi; __d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; if ! printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; then rm -rf \"$__d\"; exit 127; fi; ZDOTDIR=\"$__d\" \(quotedZshPath) -i; __st=$?; rm -rf \"$__d\"; exit $__st"
+                return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)'; if command -v tmux >/dev/null 2>&1; then exec tmux new-session -A -s \(name) \(singleQuoted(tmuxCommand)); fi; \(bootstrap)"
             }
-            return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)'; __d=$(mktemp -d \"${TMPDIR:-/tmp}/swiftterminal-ssh-XXXXXX\") || exit 127; if ! printf %s \(encoded) | (base64 -d 2>/dev/null || base64 -D) > \"$__d/.zshrc\"; then rm -rf \"$__d\"; exit 127; fi; ZDOTDIR=\"$__d\" \(quotedZshPath) -i; __st=$?; rm -rf \"$__d\"; exit $__st"
+            return "export SWIFTTERMINAL_CONNECTION_GENERATION='\(generationID)'; \(bootstrap)"
         }
         // bash needs no remote files at all: PROMPT_COMMAND is set inline,
         // removing every remote dependency (mktemp, base64, writable $HOME).

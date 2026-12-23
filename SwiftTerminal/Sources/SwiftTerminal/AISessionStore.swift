@@ -99,6 +99,9 @@ private final class AIStatement {
 
     func bind(_ value: Data?, at index: Int32) throws {
         if let value {
+            guard value.count <= Int(Int32.max) else {
+                throw AISessionStoreError.persistenceFailed("数据块超出 SQLite 限制。")
+            }
             let result = value.withUnsafeBytes { bytes in
                 sqlite3_bind_blob(raw, index, bytes.baseAddress, Int32(value.count), Self.transient)
             }
@@ -133,8 +136,9 @@ private final class AIStatement {
     }
 
     func text(_ column: Int32) -> String? {
-        guard sqlite3_column_type(raw, column) != SQLITE_NULL else { return nil }
-        return String(cString: sqlite3_column_text(raw, column))
+        guard sqlite3_column_type(raw, column) != SQLITE_NULL,
+              let pointer = sqlite3_column_text(raw, column) else { return nil }
+        return String(cString: pointer)
     }
 
     func data(_ column: Int32) -> Data? {
@@ -196,6 +200,7 @@ actor AISessionStore {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
             guard directory.standardizedFileURL.path == directory.resolvingSymlinksInPath().standardizedFileURL.path else {
                 throw AISessionStoreError.persistenceFailed("数据库目录路径包含符号链接。")
             }
@@ -204,11 +209,11 @@ actor AISessionStore {
             } catch AISessionStoreError.storeInUse {
                 return try openReadOnly()
             }
-            if FileManager.default.fileExists(atPath: databaseFile.path) {
-                let attributes = try FileManager.default.attributesOfItem(atPath: databaseFile.path)
-                if let type = attributes[.type] as? FileAttributeType, type == .typeSymbolicLink {
-                    throw AISessionStoreError.persistenceFailed("数据库路径是符号链接。")
-                }
+            var dbStat = stat()
+            if lstat(databaseFile.path, &dbStat) != 0 {
+                try SecureFileIO.createExclusivePrivateFile(at: databaseFile, contents: Data())
+            } else if (dbStat.st_mode & S_IFMT) == S_IFLNK {
+                throw AISessionStoreError.persistenceFailed("数据库路径是符号链接。")
             }
             let database = try AIDatabase(url: databaseFile)
             // Check compatibility before any PRAGMA can change the file format.
@@ -235,6 +240,10 @@ actor AISessionStore {
     private func openReadOnly() throws -> AIDatabase {
         guard FileManager.default.fileExists(atPath: databaseFile.path) else {
             throw AISessionStoreError.storeInUse
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: databaseFile.path)
+        if let type = attributes[.type] as? FileAttributeType, type == .typeSymbolicLink {
+            throw AISessionStoreError.persistenceFailed("数据库路径是符号链接。")
         }
         let database = try AIDatabase(url: databaseFile, readOnly: true)
         guard try readSchemaVersion(in: database) <= Self.schemaVersion else {
@@ -513,6 +522,7 @@ actor AISessionStore {
 
             var unique: [AINewSessionEvent] = []
             var duplicateEvents: [UUID: AINewSessionEvent] = [:]
+            var duplicateSequences: [Int64] = []
             for event in events {
                 if let existing = try readEvent(event.eventID, in: database) {
                     guard existing.sessionID == event.sessionID,
@@ -524,6 +534,7 @@ actor AISessionStore {
                         throw AISessionStoreError.staleRevision
                     }
                     duplicateEvents[event.eventID] = event
+                    duplicateSequences.append(existing.sequence)
                 } else {
                     unique.append(event)
                 }
@@ -534,15 +545,12 @@ actor AISessionStore {
             }
             if unique.isEmpty {
                 try database.execute("COMMIT;")
-                let sequences = events.compactMap { event in
-                    try? readEvent(event.eventID, in: database)?.sequence
-                }
                 return AIAppendReceipt(
                     revision: current.revision,
                     contextRevision: current.contextRevision,
                     eventIDs: events.map(\.eventID),
-                    firstSequence: sequences.min() ?? 0,
-                    lastSequence: sequences.max() ?? 0,
+                    firstSequence: duplicateSequences.min() ?? 0,
+                    lastSequence: duplicateSequences.max() ?? 0,
                     deduplicated: true
                 )
             }
@@ -781,6 +789,7 @@ actor AISessionStore {
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
+        var sourceModified = false
         for url in copies {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             guard attributes[.type] as? FileAttributeType == .typeRegular else { throw AISessionStoreError.persistenceFailed("旧记录路径不是普通文件，删除尚未完成。") }
@@ -788,11 +797,11 @@ actor AISessionStore {
             let records = try decodeLegacyRecords(data)
             let retained = records.filter { !ids.contains($0.id) }
             if retained.count != records.count {
-                try encoder.encode(retained).write(to: url, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+                try SecureFileIO.writePrivateFile(encoder.encode(retained), to: url)
+                if url == source { sourceModified = true }
             }
         }
-        if FileManager.default.fileExists(atPath: source.path) {
+        if sourceModified, FileManager.default.fileExists(atPath: source.path) {
             let sanitized = try Data(contentsOf: source)
             let digest = AISessionIdentity.digest(sanitized)
             let marker = try database.prepare("UPDATE migrations SET source_digest=? WHERE migration_key LIKE 'legacy-conversations-%';")
@@ -801,8 +810,7 @@ actor AISessionStore {
             // Preserve a valid remaining-record backup at the newly verified digest.
             if FileManager.default.fileExists(atPath: backupDirectory.path) {
                 let remainingBackup = backupDirectory.appendingPathComponent("\(digest).json")
-                try sanitized.write(to: remainingBackup, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: remainingBackup.path)
+                try SecureFileIO.writePrivateFile(sanitized, to: remainingBackup)
             }
         }
         // secure_delete overwrites removed database cells; VACUUM removes free pages.
@@ -1093,16 +1101,18 @@ actor AISessionStore {
                         results.insert(toolCallKey(requestID: event.requestID, callID: payload.callID))
                     }
                 case .compactionStarted:
-                    let payload = try decodeJSON(CompactionIDPayload.self, event.payload)
-                    openCompactions[payload.compactionID] = false
+                    if let payload = try? decodeJSON(CompactionIDPayload.self, event.payload) {
+                        openCompactions[payload.compactionID] = false
+                    }
                 case .contextProjected:
-                    let payload = try decodeJSON(AIContextProjectionPayload.self, event.payload)
-                    if openCompactions[payload.compactionID] != nil {
+                    if let payload = try? decodeJSON(AIContextProjectionPayload.self, event.payload),
+                       openCompactions[payload.compactionID] != nil {
                         openCompactions[payload.compactionID] = true
                     }
                 case .compactionEnded:
-                    let payload = try decodeJSON(CompactionIDPayload.self, event.payload)
-                    openCompactions.removeValue(forKey: payload.compactionID)
+                    if let payload = try? decodeJSON(CompactionIDPayload.self, event.payload) {
+                        openCompactions.removeValue(forKey: payload.compactionID)
+                    }
                 default:
                     break
                 }
@@ -1153,64 +1163,64 @@ actor AISessionStore {
 
     func fork(sessionID: UUID, throughSequence: Int64) async throws -> AISessionSnapshot {
         let database = try open()
-        let source = try snapshot(sessionID, in: database)
-        let sourceEvents = try events(sessionID: sessionID, in: database)
-        let prefix = sourceEvents.filter { $0.sequence <= throughSequence }
-        guard prefix.last?.sequence == throughSequence else { throw AISessionStoreError.invalidArguments }
-        let sourceMetadata = try database.prepare("SELECT profile_id,configuration_by_profile_json FROM sessions WHERE session_id=?;")
-        try sourceMetadata.bind(sessionID.uuidString, at: 1)
-        guard try sourceMetadata.stepRow(), let configurationData = sourceMetadata.data(1) else {
-            throw AISessionStoreError.sessionMissing
-        }
-        var forkProfileID = sourceMetadata.text(0).flatMap(UUID.init(uuidString:))
-        var forkConfigurations = try decodeJSON([String: AIContextConfiguration].self, configurationData)
-        var openTurns = Set<UUID>()
-        var intents = Set<String>()
-        var results = Set<String>()
-        var openCompactions = Set<UUID>()
-        var forkTitle: String?
-        for event in prefix {
-            if let payload = try? decodeJSON(AISessionEventPayload.self, event.payload) {
-                switch payload {
-                case .sessionCreated(_, _, let profileID): forkProfileID = profileID
-                case .modelSelected(let profileID, _): forkProfileID = profileID
-                case .userMessage(_, let content):
-                    if forkTitle == nil { forkTitle = String(content.prefix(80)) }
-                case .contextConfigured(let configuration):
-                    forkConfigurations[forkProfileID?.uuidString ?? "current"] = configuration
-                case .profileContextConfigured(let profileID, let configuration):
-                    forkConfigurations[profileID.uuidString] = configuration
-                default: break
-                }
-            }
-            switch event.type {
-            case .turnStarted:
-                if let id = event.turnID { openTurns.insert(id) }
-            case .turnEnded:
-                if let id = event.turnID { openTurns.remove(id) }
-            case .toolIntent:
-                if let payload = try? decodeJSON(ToolIntentPayload.self, event.payload) {
-                    intents.insert(toolCallKey(requestID: event.requestID, callID: payload.callID))
-                }
-            case .toolResult:
-                if let payload = try? decodeJSON(AIToolResultEventPayload.self, event.payload) {
-                    results.insert(toolCallKey(requestID: event.requestID, callID: payload.callID))
-                }
-            case .compactionStarted:
-                if let payload = try? decodeJSON(CompactionIDPayload.self, event.payload) { openCompactions.insert(payload.compactionID) }
-            case .compactionEnded:
-                if let payload = try? decodeJSON(CompactionIDPayload.self, event.payload) { openCompactions.remove(payload.compactionID) }
-            default:
-                break
-            }
-        }
-        guard openTurns.isEmpty, openCompactions.isEmpty, intents.isSubset(of: results) else {
-            throw AISessionStoreError.invalidArguments
-        }
-        let newID = UUID()
-        let now = Date()
+        try database.execute("BEGIN IMMEDIATE;")
         do {
-            try database.execute("BEGIN IMMEDIATE;")
+            let source = try snapshot(sessionID, in: database)
+            let sourceEvents = try events(sessionID: sessionID, in: database)
+            let prefix = sourceEvents.filter { $0.sequence <= throughSequence }
+            guard prefix.last?.sequence == throughSequence else { throw AISessionStoreError.invalidArguments }
+            let sourceMetadata = try database.prepare("SELECT profile_id,configuration_by_profile_json FROM sessions WHERE session_id=?;")
+            try sourceMetadata.bind(sessionID.uuidString, at: 1)
+            guard try sourceMetadata.stepRow(), let configurationData = sourceMetadata.data(1) else {
+                throw AISessionStoreError.sessionMissing
+            }
+            var forkProfileID = sourceMetadata.text(0).flatMap(UUID.init(uuidString:))
+            var forkConfigurations = try decodeJSON([String: AIContextConfiguration].self, configurationData)
+            var openTurns = Set<UUID>()
+            var intents = Set<String>()
+            var results = Set<String>()
+            var openCompactions = Set<UUID>()
+            var forkTitle: String?
+            for event in prefix {
+                if let payload = try? decodeJSON(AISessionEventPayload.self, event.payload) {
+                    switch payload {
+                    case .sessionCreated(_, _, let profileID): forkProfileID = profileID
+                    case .modelSelected(let profileID, _): forkProfileID = profileID
+                    case .userMessage(_, let content):
+                        if forkTitle == nil { forkTitle = String(content.prefix(80)) }
+                    case .contextConfigured(let configuration):
+                        forkConfigurations[forkProfileID?.uuidString ?? "current"] = configuration
+                    case .profileContextConfigured(let profileID, let configuration):
+                        forkConfigurations[profileID.uuidString] = configuration
+                    default: break
+                    }
+                }
+                switch event.type {
+                case .turnStarted:
+                    if let id = event.turnID { openTurns.insert(id) }
+                case .turnEnded:
+                    if let id = event.turnID { openTurns.remove(id) }
+                case .toolIntent:
+                    if let payload = try? decodeJSON(ToolIntentPayload.self, event.payload) {
+                        intents.insert(toolCallKey(requestID: event.requestID, callID: payload.callID))
+                    }
+                case .toolResult:
+                    if let payload = try? decodeJSON(AIToolResultEventPayload.self, event.payload) {
+                        results.insert(toolCallKey(requestID: event.requestID, callID: payload.callID))
+                    }
+                case .compactionStarted:
+                    if let payload = try? decodeJSON(CompactionIDPayload.self, event.payload) { openCompactions.insert(payload.compactionID) }
+                case .compactionEnded:
+                    if let payload = try? decodeJSON(CompactionIDPayload.self, event.payload) { openCompactions.remove(payload.compactionID) }
+                default:
+                    break
+                }
+            }
+            guard openTurns.isEmpty, openCompactions.isEmpty, intents.isSubset(of: results) else {
+                throw AISessionStoreError.invalidArguments
+            }
+            let newID = UUID()
+            let now = Date()
             let statement = try database.prepare("""
             INSERT INTO sessions
             (session_id, target_json, title, permission, permission_version,
@@ -1239,7 +1249,7 @@ actor AISessionStore {
             var nextSequence: Int64 = 2
             var contextRevision: Int64 = 0
             for event in prefix {
-                if event.type == .permissionChanged { continue }
+                if event.type == .permissionChanged || event.type == .sessionCreated { continue }
                 try insert(AINewSessionEvent(
                     eventID: UUID(),
                     sessionID: newID,
@@ -1738,7 +1748,7 @@ extension AISessionStore {
         let database = try open()
         let statement = try database.prepare("""
         SELECT usage_json FROM requests
-        WHERE session_id=? AND usage_json IS NOT NULL
+        WHERE session_id=? AND purpose='conversation' AND usage_json IS NOT NULL
         ORDER BY rowid DESC LIMIT 1;
         """)
         try statement.bind(sessionID.uuidString, at: 1)

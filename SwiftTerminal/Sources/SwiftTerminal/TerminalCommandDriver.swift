@@ -575,16 +575,24 @@ final class TerminalCommandDriver {
     }
 
     /// True when the cursor row looks like an interactive password prompt
-    /// (`Password:`, `[sudo] password`, `密码：`). Only the cursor row counts:
-    /// output rows that merely mention "password" sit above the cursor.
+    /// (`Password:`, `[sudo] password for user:`, `密码：`). Only the cursor
+    /// row counts, and it must end with a prompt colon so ordinary text that
+    /// merely mentions "password" cannot trigger automatic credential input.
     private static func looksLikePasswordPrompt(terminal: Terminal) -> Bool {
         let rows = terminal.getDims().rows
         let count = TerminalRunReading.lineCount(terminal)
         let cursor = terminal.getCursorLocation()
         let cursorRow = max(0, count - rows) + cursor.y
         guard let text = TerminalRunReading.lineText(terminal, row: cursorRow) else { return false }
-        let lowered = text.lowercased()
-        return lowered.contains("password") || text.contains("密码")
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasSuffix(":") || trimmed.hasSuffix("：") else { return false }
+        let lowered = trimmed.lowercased()
+        return lowered.hasSuffix("password:")
+            || lowered.hasSuffix("password：")
+            || lowered.contains("[sudo] password for ")
+            || lowered.hasSuffix("passphrase:")
+            || trimmed.hasSuffix("密码:")
+            || trimmed.hasSuffix("密码：")
     }
 
     private func lastContentRow(in terminal: Terminal) -> Int {
@@ -643,7 +651,7 @@ __swiftterminal_end() {
   builtin printf '\033]0;__SWIFTTERMINAL_PROOF=%s;%d\007\033]133;P;k=c\007' "$__SWIFTTERMINAL_NONCE" "$__swiftterminal_exit_status"
   if [ -n "${SWIFTTERMINAL_EXIT_STATUS_FILE:-}" ]; then
     local __swiftterminal_proof_tmp="${SWIFTTERMINAL_EXIT_STATUS_FILE}.${__SWIFTTERMINAL_NONCE}.tmp"
-    builtin printf '%s\n%d\n' "$__SWIFTTERMINAL_NONCE" "$__swiftterminal_exit_status" > "$__swiftterminal_proof_tmp" && /bin/mv -f "$__swiftterminal_proof_tmp" "$SWIFTTERMINAL_EXIT_STATUS_FILE"
+    (set -C; builtin printf '%s\n%d\n' "$__SWIFTTERMINAL_NONCE" "$__swiftterminal_exit_status" > "$__swiftterminal_proof_tmp") && /bin/mv -f "$__swiftterminal_proof_tmp" "$SWIFTTERMINAL_EXIT_STATUS_FILE"
   fi
   unset __SWIFTTERMINAL_NONCE
   return "$__swiftterminal_exit_status"
@@ -660,8 +668,11 @@ __swiftterminal_end() {
     static func inputPayload(_ command: String) -> [UInt8] {
         var payload: [UInt8] = []
         if command.contains("\n") || command.contains("\r") {
+            let sanitized = command
+                .replacingOccurrences(of: "\u{1B}[200~", with: "")
+                .replacingOccurrences(of: "\u{1B}[201~", with: "")
             payload.append(contentsOf: "\u{1B}[200~".utf8)
-            payload.append(contentsOf: command.utf8)
+            payload.append(contentsOf: sanitized.utf8)
             payload.append(contentsOf: "\u{1B}[201~".utf8)
         } else {
             payload.append(contentsOf: command.utf8)
@@ -943,7 +954,7 @@ enum TerminalRunReading {
         let lines = contents.components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
-        guard lines.count >= 2, let status = Int32(lines[lines.count - 1]) else { return nil }
+        guard lines.count == 2, let status = Int32(lines[1]) else { return nil }
         return TerminalCompletionProof(nonce: lines[0], exitStatus: status)
     }
 

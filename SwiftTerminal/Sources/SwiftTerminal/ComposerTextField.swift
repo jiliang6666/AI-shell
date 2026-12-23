@@ -47,13 +47,37 @@ struct ComposerTextField: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    @MainActor
     final class Coordinator: NSObject, NSTextViewDelegate {
         var parent: ComposerTextField
+        private var syncedText = ""
         init(_ parent: ComposerTextField) { self.parent = parent }
 
+        func syncDraft(to view: ComposerTextView) {
+            guard !view.hasMarkedText() else { return }
+            syncedText = parent.text
+            if view.string != syncedText { view.string = syncedText }
+        }
+
         func textDidChange(_ notification: Notification) {
-            guard let view = notification.object as? ComposerTextView else { return }
-            parent.text = view.string
+            guard let view = notification.object as? ComposerTextView, !view.hasMarkedText() else { return }
+            let draft = parent.text
+            var edited = view.string
+            if draft != syncedText, !draft.isEmpty {
+                let prefix = syncedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : syncedText + "\n\n"
+                guard draft.hasPrefix(prefix) else {
+                    syncDraft(to: view)
+                    return
+                }
+                let restored = String(draft.dropFirst(prefix.count))
+                let isEmpty = edited.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                edited = isEmpty ? restored : "\(edited)\n\n\(restored)"
+                let selection = view.selectedRange()
+                view.string = edited
+                if !isEmpty { view.setSelectedRange(selection) }
+            }
+            syncedText = edited
+            if draft != edited { parent.text = edited }
         }
     }
 
@@ -91,7 +115,7 @@ struct ComposerTextField: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let view = scrollView.documentView as? ComposerTextView else { return }
         context.coordinator.parent = self
-        if !view.hasMarkedText(), view.string != text { view.string = text }
+        context.coordinator.syncDraft(to: view)
         view.placeholder = placeholder
         if view.font != font { view.font = font }
         view.onReturn = onSubmit

@@ -210,3 +210,51 @@ func smbVerifiedHostAlias() throws {
     #expect(!SMBMountService.matching(wrongShare, expected, aliases: aliases))
     #expect(!SMBMountService.matching(actual, expected, aliases: { [$0] }))
 }
+
+private enum WorkspaceFileState: CaseIterable {
+    case valid, missing, corrupt
+}
+
+@Test("Saving workspace data scrubs plaintext passwords from an existing legacy backup",
+      arguments: WorkspaceFileState.allCases)
+private func smbLegacyBackupScrubbed(state: WorkspaceFileState) throws {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("WorkspaceBackup-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    var original = WorkspaceData()
+    var saved = profile()
+    saved.password = "legacy-password"
+    original.smbMounts = [saved]
+    let workspaceFile = root.appendingPathComponent("workspace-data.json")
+    let backupFile = root.appendingPathComponent("workspace-data.before-smb-v2.json")
+    try SecureFileIO.writePrivateFile(JSONEncoder().encode(original), to: backupFile)
+    let corruptData = Data("{".utf8)
+    switch state {
+    case .valid:
+        try SecureFileIO.writePrivateFile(JSONEncoder().encode(original), to: workspaceFile)
+    case .missing:
+        break
+    case .corrupt:
+        try SecureFileIO.writePrivateFile(corruptData, to: workspaceFile)
+    }
+
+    var updated = original
+    updated.smbMounts[0].name = "Renamed"
+    updated.smbMounts[0].password = "new-password"
+    if state == .corrupt {
+        #expect(throws: SMBMountFailure.self) {
+            try WorkspaceDataStore.save(updated, directory: root)
+        }
+        #expect(try Data(contentsOf: workspaceFile) == corruptData)
+    } else {
+        try WorkspaceDataStore.save(updated, directory: root)
+        let current = try JSONDecoder().decode(WorkspaceData.self, from: Data(contentsOf: workspaceFile))
+        #expect(current.smbMounts[0].name == "Renamed")
+        #expect(current.smbMounts[0].password == "new-password")
+    }
+
+    let backup = try JSONDecoder().decode(WorkspaceData.self, from: Data(contentsOf: backupFile))
+    #expect(backup.smbMounts.count == 1)
+    #expect(backup.smbMounts[0].password.isEmpty)
+    #expect(backup.smbMounts[0].name == "NAS 资料")
+}

@@ -562,7 +562,7 @@ final class FileOperationsTests: XCTestCase {
 
         XCTAssertTrue(arguments.contains("-J"))
         XCTAssertTrue(arguments.contains("ops@bastion:2222"))
-        XCTAssertEqual(arguments.last, "admin@2001:db8::2")
+        XCTAssertEqual(arguments.last, "admin@[2001:db8::2]")
         XCTAssertFalse(arguments.contains("-L"))
         XCTAssertFalse(arguments.contains("ServerAliveInterval=30"))
     }

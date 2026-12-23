@@ -264,6 +264,8 @@ enum ShellCommandSafety {
             return isReadOnlyPrintf(arguments)
         case "date":
             return isReadOnlyDate(arguments)
+        case "lipo":
+            return isReadOnlyLipo(arguments)
         case "hostname":
             return arguments.isEmpty || arguments.allSatisfy { ["-s", "-f", "-d", "-i", "-I"].contains($0) }
         case "mount":
@@ -361,5 +363,11 @@ enum ShellCommandSafety {
             return false
         }
         return true
+    }
+
+    private static func isReadOnlyLipo(_ arguments: [String]) -> Bool {
+        let queryModes: Set<String> = ["-info", "-detailed_info", "-archs", "-verify_arch"]
+        guard arguments.contains(where: queryModes.contains) else { return false }
+        return arguments.allSatisfy { !$0.hasPrefix("-") || queryModes.contains($0) }
     }
 }

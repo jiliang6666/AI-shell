@@ -1002,13 +1002,12 @@ final class TerminalAIModel: ObservableObject {
 
     @discardableResult
     func selectModel(_ profileID: UUID, sessionID: UUID) async -> Bool {
+        await sessionLoadTask?.value
         guard sessionID == conversationID, canSelectModel,
               let selectedProfile = profiles.first(where: { $0.id == profileID }) else {
             errorMessage = "找不到模型配置，或当前会话正忙。"
             return false
         }
-        await sessionLoadTask?.value
-        guard sessionID == conversationID, canSelectModel else { return false }
         do {
             try await sessionCoordinator.selectModel(sessionID: sessionID, profileID: selectedProfile.id, contextWindow: selectedProfile.contextWindow)
             profile = selectedProfile

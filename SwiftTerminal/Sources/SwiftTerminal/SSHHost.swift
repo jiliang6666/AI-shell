@@ -155,6 +155,10 @@ enum SSHHostAddress {
         return normalizedIPv6Value(value) != nil
     }
 
+    static func isValidIPv6(_ value: String) -> Bool {
+        normalizedIPv6Value(value) != nil
+    }
+
     static func hasValidIPv6ScopeIfPresent(_ value: String) -> Bool {
         !value.contains("%") || normalizedIPv6Value(value) != nil
     }
@@ -287,7 +291,7 @@ struct SSHForwardRule: Codable, Identifiable, Equatable, Sendable {
               SSHHostAddress.hasValidIPv6ScopeIfPresent(value) else {
             return false
         }
-        return !value.contains(":") || SSHHostAddress.isIPv6Literal(value)
+        return !value.contains(":") || SSHHostAddress.isValidIPv6(value)
     }
 
     var isValid: Bool {

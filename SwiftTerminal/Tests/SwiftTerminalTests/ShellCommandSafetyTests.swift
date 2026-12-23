@@ -18,6 +18,10 @@ import Testing
     "uname -a; id; pwd",
     "defaults read com.apple.dock",
     "diskutil list",
+    "lipo -info /bin/ls",
+    "lipo -archs /bin/ls",
+    "lipo /bin/ls -info",
+    "lipo -verify_arch arm64 /bin/ls",
 ])
 func readOnlyCommandsAreClassifiedReadOnly(_ command: String) {
     #expect(ShellCommandSafety.isReadOnly(command))
@@ -41,6 +45,8 @@ func readOnlyCommandsAreClassifiedReadOnly(_ command: String) {
     "sed -i '' s/a/b/ file",
     "find . -delete",
     "launchctl unload service",
+    "lipo -create /bin/ls /bin/cat -o /tmp/fat",
+    "lipo -thin arm64 /bin/ls -o /tmp/thin",
 ])
 func mutatingCommandsAreNotReadOnly(_ command: String) {
     #expect(!ShellCommandSafety.isReadOnly(command))

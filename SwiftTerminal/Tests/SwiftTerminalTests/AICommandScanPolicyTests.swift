@@ -105,6 +105,12 @@ struct AICommandScanPolicyTests {
         #expect(AICommandScanPolicy.violation(for: "env -C / du -sh /opt/example") == nil)
     }
 
+    @Test func envSplitStringDoesNotHideNestedScans() {
+        #expect(AICommandScanPolicy.violation(for: "env -S 'du -sh /'") != nil)
+        #expect(AICommandScanPolicy.violation(for: "env '-Sdu -sh /'") != nil)
+        #expect(AICommandScanPolicy.violation(for: "env -S 'uname -a'") == nil)
+    }
+
     @Test func dynamicScansAndDepthExhaustionFailClosed() {
         #expect(AICommandScanPolicy.violation(for: "echo / | xargs du -sh") != nil)
         #expect(AICommandScanPolicy.violation(for: #"echo "$(du -sh /)""#) != nil)

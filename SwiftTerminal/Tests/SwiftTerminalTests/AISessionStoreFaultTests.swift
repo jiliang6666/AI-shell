@@ -58,7 +58,10 @@ func sessionStoreRejectsInvalidEventBatch(_ fault: String) async throws {
     #expect(try await store.readEvents(sessionID: session.id).count == 1)
 }
 
-@Test("Corrupt events cannot be silently omitted by load or crash recovery", arguments: ["future", "unknown", "empty", "mismatch", "identifier"])
+@Test("Corrupt events cannot be silently omitted by load, fork or crash recovery", arguments: [
+    "future", "unknown", "empty", "mismatch", "identifier",
+    "compaction_started", "context_projected", "compaction_committed", "compaction_ended"
+])
 func sessionStoreFailsClosedOnCorruptEvent(_ fault: String) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("AICorruptEvent-\(UUID())")
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -67,13 +70,15 @@ func sessionStoreFailsClosedOnCorruptEvent(_ fault: String) async throws {
     let event = AINewSessionEvent(sessionID: session.id, type: .userMessage,
         payload: AISessionEventPayload.userMessage(messageID: UUID(), content: "original").data)
     _ = try await store.append([event], expectedRevision: session.revision)
+    let sequence = try #require(try await store.readEvents(sessionID: session.id).last?.sequence)
     let assignment: String
     switch fault {
     case "future": assignment = "payload_version=2"
     case "unknown": assignment = "event_type='future_event'"
     case "empty": assignment = "payload_json='{}'"
     case "mismatch": assignment = "event_type='permission_changed'"
-    default: assignment = "turn_id='not-a-uuid'"
+    case "identifier": assignment = "turn_id='not-a-uuid'"
+    default: assignment = "event_type='\(fault)', payload_json='{}'"
     }
     let file = directory.appendingPathComponent("ai-sessions.sqlite3")
     try editSessionDatabase(file, sql: "UPDATE events SET \(assignment) WHERE event_id='\(event.eventID.uuidString)';")
@@ -81,6 +86,7 @@ func sessionStoreFailsClosedOnCorruptEvent(_ fault: String) async throws {
     await #expect(throws: AISessionStoreError.self) { try await store.load(sessionID: session.id) }
     await #expect(throws: AISessionStoreError.self) { try await store.readEvents(sessionID: session.id) }
     await #expect(throws: AISessionStoreError.self) { try await store.recoverInterruptedSessions() }
+    await #expect(throws: AISessionStoreError.self) { try await store.fork(sessionID: session.id, throughSequence: sequence) }
     if fault == "future" || fault == "unknown" {
         await #expect(throws: AISessionStoreError.unsupportedSchema) { try await store.load(sessionID: session.id) }
     }
@@ -114,6 +120,23 @@ func corruptSessionDatabaseIsNotReplaced() async throws {
     let store = AISessionStore(directory: directory)
     await #expect(throws: AISessionStoreError.self) { try await store.list() }
     #expect(try Data(contentsOf: file) == bytes)
+}
+
+@Test("A symlinked session directory leaves the target permissions and contents intact")
+func sessionStoreRejectsSymlinkDirectory() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("AISymlink-\(UUID())")
+    let target = root.appendingPathComponent("target")
+    let link = root.appendingPathComponent("link")
+    let manager = FileManager.default
+    try manager.createDirectory(at: target, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: root) }
+    try manager.setAttributes([.posixPermissions: 0o750], ofItemAtPath: target.path)
+    try manager.createSymbolicLink(at: link, withDestinationURL: target)
+    let store = AISessionStore(directory: link)
+    await #expect(throws: AISessionStoreError.self) { try await store.list() }
+    let attributes = try manager.attributesOfItem(atPath: target.path)
+    #expect(attributes[.posixPermissions] as? Int == 0o750)
+    #expect(try manager.contentsOfDirectory(atPath: target.path).isEmpty)
 }
 
 @Test("Symlinked database and lock paths are rejected without modifying the target", arguments: ["ai-sessions.sqlite3", "ai-sessions.lock"])

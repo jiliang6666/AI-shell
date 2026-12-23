@@ -694,20 +694,37 @@ enum WorkspaceDataStore {
     }
 
     static func save(_ value: WorkspaceData) throws {
+        try save(value, directory: directory)
+    }
+
+    static func save(_ value: WorkspaceData, directory: URL) throws {
         try SecureFileIO.ensurePrivateDirectory(directory)
+        let file = directory.appendingPathComponent("workspace-data.json")
+        let backup = directory.appendingPathComponent("workspace-data.before-smb-v2.json")
+        let hasBackup = FileManager.default.fileExists(atPath: backup.path)
+        if hasBackup,
+           let existing = try? Data(contentsOf: backup),
+           let existingValue = try? JSONDecoder().decode(WorkspaceData.self, from: existing),
+           existingValue.smbMounts.contains(where: { !$0.password.isEmpty }) {
+            try SecureFileIO.writePrivateFile(JSONEncoder().encode(scrubbed(existingValue)), to: backup)
+        }
         if FileManager.default.fileExists(atPath: file.path) {
             let previous = try Data(contentsOf: file)
-            guard var decoded = try? JSONDecoder().decode(WorkspaceData.self, from: previous) else {
+            guard let decoded = try? JSONDecoder().decode(WorkspaceData.self, from: previous) else {
                 throw SMBMountFailure(message: "工作区资料损坏，原文件已保留。请恢复备份后再保存，避免丢失连接资料。")
             }
-            let backup = directory.appendingPathComponent("workspace-data.before-smb-v2.json")
-            if !FileManager.default.fileExists(atPath: backup.path) {
-                for index in decoded.smbProfiles.indices {
-                    decoded.smbProfiles[index].password = ""
-                }
-                try SecureFileIO.writePrivateFile(JSONEncoder().encode(decoded), to: backup)
+            if !hasBackup {
+                try SecureFileIO.writePrivateFile(JSONEncoder().encode(scrubbed(decoded)), to: backup)
             }
         }
         try SecureFileIO.writePrivateFile(JSONEncoder().encode(value), to: file)
+    }
+
+    private static func scrubbed(_ value: WorkspaceData) -> WorkspaceData {
+        var result = value
+        for index in result.smbMounts.indices {
+            result.smbMounts[index].password = ""
+        }
+        return result
     }
 }

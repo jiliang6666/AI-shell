@@ -2,6 +2,9 @@ import Foundation
 
 enum AICommandScanPolicy {
     private static let maximumWrapperDepth = 8
+    private static let envOptionsWithValues: Set<String> = [
+        "-u", "--unset", "-C", "--chdir", "-P", "-S", "--split-string",
+    ]
 
     private struct Scan {
         var tool: String
@@ -119,10 +122,13 @@ enum AICommandScanPolicy {
             let changesDirectory = arguments.contains { $0 == "-C" || $0 == "--chdir" || $0.hasPrefix("--chdir=") }
             let envArguments = Array(arguments.dropFirst(wrapperCommandIndex(
                 in: arguments,
-                optionsWithValues: ["-u", "--unset", "-C", "--chdir", "-S", "--split-string"]
+                optionsWithValues: envOptionsWithValues
             )))
             let commandArguments = envArguments.drop(while: { $0.contains("=") && !$0.hasPrefix("-") })
-            let nestedScans = scans(in: Array(commandArguments), depth: nestedDepth)
+            let splitScans = envSplitStrings(in: arguments).flatMap {
+                scans(in: "env " + $0, depth: nestedDepth)
+            }
+            let nestedScans = scans(in: Array(commandArguments), depth: nestedDepth) + splitScans
             guard changesDirectory else { return nestedScans }
             return nestedScans.map { scan in
                 var changedScope = scan
@@ -1142,6 +1148,34 @@ enum AICommandScanPolicy {
             }
         }
         return index
+    }
+
+    private static func envSplitStrings(in arguments: [String]) -> [String] {
+        var result: [String] = []
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            if argument == "--" || !argument.hasPrefix("-") || argument == "-" {
+                break
+            }
+            if argument == "-S" || argument == "--split-string" {
+                if index + 1 < arguments.count { result.append(arguments[index + 1]) }
+                index += 2
+                continue
+            }
+            if argument.hasPrefix("--split-string=") {
+                result.append(String(argument.dropFirst("--split-string=".count)))
+                index += 1
+                continue
+            }
+            if argument.hasPrefix("-S"), !argument.hasPrefix("--"), argument.count > 2 {
+                result.append(String(argument.dropFirst(2)))
+                index += 1
+                continue
+            }
+            index += optionConsumesNextArgument(argument, optionsWithValues: envOptionsWithValues) ? 2 : 1
+        }
+        return result
     }
 
     private static func timeoutCommand(_ arguments: [String]) -> [String] {

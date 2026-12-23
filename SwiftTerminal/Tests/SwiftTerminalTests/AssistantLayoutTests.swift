@@ -4,6 +4,34 @@ import SwiftUI
 import Testing
 @testable import SwiftTerminal
 
+@Test("Restored pending inputs survive IME commit and cancellation", arguments: ["", "已有草稿"], ["", "你"])
+@MainActor
+func composerRestoresPendingInputsDuringComposition(initial: String, committed: String) {
+    _ = NSApplication.shared
+    var draft = initial
+    let field = ComposerTextField(text: Binding(get: { draft }, set: { draft = $0 }),
+        placeholder: "", font: .systemFont(ofSize: 13), disabled: false, onSubmit: {})
+    let coordinator = field.makeCoordinator()
+    let editor = ComposerTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 80))
+    coordinator.syncDraft(to: editor)
+    editor.delegate = coordinator
+    let end = NSRange(location: initial.utf16.count, length: 0)
+    editor.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: end)
+    #expect(draft == initial)
+
+    draft = initial.isEmpty ? "待输入" : "\(initial)\n\n待输入"
+    coordinator.syncDraft(to: editor)
+    #expect(editor.hasMarkedText())
+    #expect(editor.string == initial + "ni")
+
+    editor.insertText(committed, replacementRange: editor.markedRange())
+    coordinator.syncDraft(to: editor)
+    let input = initial + committed
+    let expected = input.isEmpty ? "待输入" : "\(input)\n\n待输入"
+    #expect(draft == expected)
+    #expect(editor.string == expected)
+}
+
 @Test("Long chat drafts wrap when resized and scroll inside the composer")
 @MainActor
 func composerWrapsAndScrollsLongDrafts() throws {

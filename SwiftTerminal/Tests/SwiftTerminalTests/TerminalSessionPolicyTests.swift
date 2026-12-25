@@ -25,6 +25,40 @@ struct TerminalSessionPolicyTests {
         #expect(TerminalSessionPolicy.existingSession(for: host, in: [other]) == nil)
     }
 
+    @Test("A closed SSH session reopens once for the same host and window")
+    func sshHistoryIsScopedToHostAndWindow() {
+        let host = SSHHost(name: "NAS", address: "nas.local", username: "admin")
+        let otherHost = SSHHost(name: "Other", address: "other.local", username: "me")
+        let session = TerminalSession(host: host)
+        var history = ShellWindowHistory()
+        var otherWindow = ShellWindowHistory()
+        history.retain(session)
+
+        #expect(otherWindow.reopenID(host: host, workingDirectory: nil) == nil)
+        #expect(history.reopenID(host: otherHost, workingDirectory: nil) == nil)
+        #expect(history.retainedIDs == [session.id])
+        #expect(history.reopenID(host: host, workingDirectory: nil) == session.id)
+        #expect(history.retainedIDs.isEmpty)
+        #expect(history.reopenID(host: host, workingDirectory: nil) == nil)
+    }
+
+    @Test("Local sessions reopen in reverse closing order within each directory")
+    func localHistoryReopensLastClosedInDirectory() {
+        let first = TerminalSession(host: nil, startingDirectory: "/work")
+        let second = TerminalSession(host: nil, startingDirectory: "/work")
+        let other = TerminalSession(host: nil, startingDirectory: "/other")
+        var history = ShellWindowHistory()
+        history.retain(first)
+        history.retain(second)
+        history.retain(other)
+
+        #expect(history.reopenID(host: nil, workingDirectory: "/work") == second.id)
+        #expect(history.reopenID(host: nil, workingDirectory: "/work") == first.id)
+        #expect(history.reopenID(host: nil, workingDirectory: "/work") == nil)
+        #expect(history.reopenID(host: nil, workingDirectory: "/other") == other.id)
+        #expect(history.retainedIDs.isEmpty)
+    }
+
     @Test("Deleting a saved host removes its SSH sidebar row but keeps the session")
     func deletedHostDoesNotRemainInSSHList() {
         let host = SSHHost(name: "Old host", address: "old.local", username: "admin")

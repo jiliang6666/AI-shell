@@ -104,7 +104,6 @@ struct SwiftTerminalApp: App {
 
 extension Notification.Name {
     static let openTerminalAtDirectory = Notification.Name("SwiftTerminal.openTerminalAtDirectory")
-    static let terminalHistoryDeleted = Notification.Name("SwiftTerminal.terminalHistoryDeleted")
     static let newTerminalTab = Notification.Name("SwiftTerminal.newTerminalTab")
     static let closeTerminalTab = Notification.Name("SwiftTerminal.closeTerminalTab")
     static let clearTerminal = Notification.Name("SwiftTerminal.clearTerminal")

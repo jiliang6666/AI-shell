@@ -72,6 +72,62 @@ struct WorkspaceWindowRecoveryTests {
         #expect(presented == 0)
     }
 
+    @Test("Only the last window using a terminal clears its chats and reopening remains writable")
+    func closingWindowClearsOwnedChats() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("WindowHistory-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tombstones = root.appendingPathComponent("execution-deletions.json")
+        let store = AISessionStore(directory: root, executionHistoryTombstonesURL: tombstones)
+        let coordinator = AISessionCoordinator(store: store, legacyArchiveURL: root.appendingPathComponent("legacy.json"),
+                                               resumeExecutionHistory: {})
+        let first = makeWindow()
+        let second = makeWindow()
+        let exclusive = UUID()
+        let shared = UUID()
+        let unrelated = UUID()
+        func target(_ id: UUID) -> AITargetSnapshot {
+            AITargetSnapshot(hostID: nil, terminalSessionID: id, workingDirectory: nil, displayName: "本机")
+        }
+        let original = try await store.create(target: target(exclusive), modelProfileID: nil)
+        _ = try await store.create(target: target(exclusive), modelProfileID: nil)
+        _ = try await store.create(target: target(shared), modelProfileID: nil)
+        _ = try await store.create(target: target(unrelated), modelProfileID: nil)
+        let windows = WorkspaceWindowCoordinator(onLastTerminalClose: { ids in
+            coordinator.clearWindowHistory(terminalIDs: ids, models: [])
+        })
+        windows.register(first, terminalIDs: [shared])
+        windows.updateTerminals([exclusive, shared], in: first)
+        windows.register(second, terminalIDs: [shared])
+        var history = ShellWindowHistory()
+        history.retain(TerminalSession(id: exclusive, host: nil))
+        history.retain(TerminalSession(id: shared, host: nil))
+        windows.updateTerminals(history.terminalIDs(including: []), in: first)
+        let settings = makeWindow()
+        settings.close()
+        #expect(coordinator.windowCleanup == nil)
+        #expect(try await store.list(filter: .terminal(exclusive)).count == 2)
+        first.close()
+        let reopened = TerminalAIModel(terminalSessionID: exclusive,
+            modelProfileStore: ModelProfileStore(directory: root.appendingPathComponent("profiles")),
+            sessionCoordinator: coordinator, archiveWriter: { _ in })
+        await coordinator.windowCleanup?.value
+        for _ in 0..<100 {
+            if try await store.list(filter: .terminal(exclusive)).count == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(try await store.list(filter: .terminal(exclusive)).map(\.id) == [reopened.conversationID])
+        #expect(reopened.conversationID != original.id)
+        await #expect(throws: AISessionStoreError.sessionMissing) {
+            try await store.create(sessionID: original.id, target: target(exclusive), modelProfileID: nil)
+        }
+        #expect(try await store.list(filter: .terminal(shared)).count == 1)
+        second.close()
+        await coordinator.windowCleanup?.value
+        #expect(try await store.list(filter: .terminal(shared)).isEmpty)
+        #expect(try await store.list(filter: .terminal(unrelated)).count == 1)
+        #expect(!FileManager.default.fileExists(atPath: tombstones.path))
+    }
+
     @Test("Rapid reopen events coalesce, while a failed opening can be retried")
     func repeatedReopenEvents() {
         var opened = 0

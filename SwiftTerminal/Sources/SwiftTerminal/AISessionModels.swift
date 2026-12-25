@@ -314,6 +314,7 @@ struct AISessionSnapshot: Codable, Sendable {
     var summarizedMessageIDs: Set<UUID>
     var parentSessionID: UUID?
     var forkSequence: Int64?
+    var olderMessageCursor: Int64?
 }
 
 struct AIContextProjectionPayload: Codable, Sendable {

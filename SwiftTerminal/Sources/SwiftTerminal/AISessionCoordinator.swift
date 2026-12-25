@@ -47,6 +47,23 @@ final class AISessionCoordinator: ObservableObject {
     @Published private(set) var isReadOnly = false
     @Published private(set) var permissionPreferences: [AIPermissionScope: AIPermissionPreference] = [:]
     private var bootstrapTask: Task<Void, Never>?
+    private(set) var windowCleanup: Task<Void, Never>?
+
+    func clearWindowHistory(terminalIDs: Set<UUID>, models: [TerminalAIModel]) {
+        let previous = windowCleanup
+        windowCleanup = Task {
+            await previous?.value
+            for model in models { await model.prepareForTerminalDeletion() }
+            await bootstrap()
+            do {
+                if let bootstrapErrorMessage { throw AISessionStoreError.persistenceFailed(bootstrapErrorMessage) }
+                try await store.clearWindowHistory(terminalIDs: terminalIDs)
+            } catch {
+                await setPersistentError(error)
+            }
+            await refresh()
+        }
+    }
 
     func bootstrap() async {
         if didBootstrap { return }
@@ -116,7 +133,7 @@ final class AISessionCoordinator: ObservableObject {
         do {
             let summaries = try await store.list(filter: .terminal(terminalID), limit: 1)
             guard let id = summaries.first?.id else { return nil }
-            return try await store.load(sessionID: id)
+            return try await store.history(sessionID: id)
         } catch {
             await setPersistentError(error)
             return nil

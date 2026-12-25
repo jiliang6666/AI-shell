@@ -614,6 +614,50 @@ actor AISessionStore {
         }
     }
 
+    struct HistoryPage: Sendable {
+        var messages: [ChatMessage]
+        var beforeSequence: Int64?
+    }
+
+    func history(sessionID: UUID) throws -> AISessionSnapshot {
+        let database = try open()
+        var session = try snapshot(sessionID, in: database, metadataOnly: true)
+        let page = try historyPage(sessionID: sessionID, before: Int64.max, excluding: [])
+        session.messages = page.messages
+        session.olderMessageCursor = page.beforeSequence
+        return session
+    }
+
+    func historyPage(sessionID: UUID, before: Int64, excluding newer: [ChatMessage]) throws -> HistoryPage {
+        let statement = try open().prepare("""
+        SELECT event_id, session_id, sequence, timestamp, event_type, turn_id, request_id, payload_version, payload_json
+        FROM events WHERE session_id=? AND sequence<?
+          AND event_type IN ('user_message','assistant_message','migration_imported','tool_result')
+        ORDER BY sequence DESC;
+        """)
+        try statement.bind(sessionID.uuidString, at: 1)
+        try statement.bind(before, at: 2)
+        func toolKey(_ message: ChatMessage) -> String? {
+            guard message.role == "tool", let call = message.toolCallID else { return nil }
+            return "\(message.turnID?.uuidString ?? ""):\(toolCallKey(requestID: message.requestID, callID: call))"
+        }
+        var ids = Set(newer.map(\.id))
+        var tools = Set(newer.compactMap(toolKey))
+        var page: [ChatMessage] = []
+        var oldest = before
+        while try statement.stepRow() {
+            let event = try event(from: statement)
+            guard let message = try transcriptMessage(event), ids.insert(message.id).inserted else { continue }
+            if let key = toolKey(message), !tools.insert(key).inserted { continue }
+            if page.count == 20 {
+                return HistoryPage(messages: page.reversed(), beforeSequence: oldest)
+            }
+            page.append(message)
+            oldest = event.sequence
+        }
+        return HistoryPage(messages: page.reversed(), beforeSequence: nil)
+    }
+
     func load(sessionID: UUID) async throws -> AISessionSnapshot {
         let database = try open()
         return try snapshot(sessionID, in: database)
@@ -712,25 +756,39 @@ actor AISessionStore {
     /// Durable deletion barrier contains identifiers only, never conversation content.
     /// Any stale archive task trying to recreate these identities is rejected by create().
     func deleteTerminalHistory(terminalID: UUID) async throws {
+        try removeHistory(terminalIDs: [terminalID], retireTerminal: terminalID)
+    }
+
+    func clearWindowHistory(terminalIDs: Set<UUID>) throws {
+        try removeHistory(terminalIDs: terminalIDs, retireTerminal: nil)
+    }
+
+    private func removeHistory(terminalIDs: Set<UUID>, retireTerminal: UUID?) throws {
         let database = try open()
         do {
             try database.execute("BEGIN IMMEDIATE;")
-            let barrier = try database.prepare("INSERT INTO deleted_terminals(terminal_id,cleanup_pending) VALUES (?,1) ON CONFLICT(terminal_id) DO UPDATE SET cleanup_pending=1;")
-            try barrier.bind(terminalID.uuidString, at: 1)
-            try barrier.stepDone()
-            let sessions = try database.prepare("SELECT session_id FROM sessions WHERE JSON_EXTRACT(target_json, '$.terminalSessionID')=?;")
-            try sessions.bind(terminalID.uuidString, at: 1)
-            var ids: [UUID] = []
-            while try sessions.stepRow() {
-                guard let raw = sessions.text(0), let id = UUID(uuidString: raw) else { throw AISessionStoreError.persistenceFailed("会话标识损坏。") }
-                ids.append(id)
+            var removed = false
+            for terminalID in terminalIDs {
+                let sessions = try database.prepare("SELECT session_id FROM sessions WHERE JSON_EXTRACT(target_json, '$.terminalSessionID')=?;")
+                try sessions.bind(terminalID.uuidString, at: 1)
+                var ids: [UUID] = []
+                while try sessions.stepRow() {
+                    guard let raw = sessions.text(0), let id = UUID(uuidString: raw) else { throw AISessionStoreError.persistenceFailed("会话标识损坏。") }
+                    ids.append(id)
+                }
+                for id in ids {
+                    let deleted = try database.prepare("INSERT OR IGNORE INTO deleted_sessions(session_id,terminal_id) VALUES (?,?);")
+                    try deleted.bind(id.uuidString, at: 1)
+                    try deleted.bind(terminalID.uuidString, at: 2)
+                    try deleted.stepDone()
+                    try delete(sessionID: id, in: database)
+                    removed = true
+                }
             }
-            for id in ids {
-                let deleted = try database.prepare("INSERT OR IGNORE INTO deleted_sessions(session_id,terminal_id) VALUES (?,?);")
-                try deleted.bind(id.uuidString, at: 1)
-                try deleted.bind(terminalID.uuidString, at: 2)
-                try deleted.stepDone()
-                try delete(sessionID: id, in: database)
+            if removed || retireTerminal != nil {
+                let barrier = try database.prepare("INSERT INTO deleted_terminals(terminal_id,cleanup_pending) VALUES (?,1) ON CONFLICT(terminal_id) DO UPDATE SET cleanup_pending=1;")
+                try barrier.bind((retireTerminal ?? Self.unassignedLegacyTerminalID).uuidString, at: 1)
+                try barrier.stepDone()
             }
             try database.execute("COMMIT;")
         } catch {
@@ -738,7 +796,7 @@ actor AISessionStore {
             throw persistence(error)
         }
         do {
-            if terminalID != Self.unassignedLegacyTerminalID {
+            if let terminalID = retireTerminal, terminalID != Self.unassignedLegacyTerminalID {
                 try ExecutionHistoryStore.markTerminalDeleted(terminalID, tombstonesAt: executionHistoryTombstonesURL)
             }
             try finishPendingTerminalCleanup(in: database)
@@ -1086,12 +1144,13 @@ actor AISessionStore {
         var unknownCalls: [String] = []
         var discarded: [UUID] = []
         for id in ids {
-            let events = try events(sessionID: id, in: database)
+            let statement = try eventStatement(sessionID: id, in: database)
             var openTurns = Set<UUID>()
             var openCompactions: [UUID: Bool] = [:]
             var intents = Set<String>()
             var results = Set<String>()
-            for event in events {
+            while try statement.stepRow() {
+                let event = try event(from: statement)
                 switch event.type {
                 case .turnStarted:
                     if let turnID = event.turnID { openTurns.insert(turnID) }
@@ -1410,12 +1469,20 @@ actor AISessionStore {
     }
 
     private func events(sessionID: UUID, in database: AIDatabase) throws -> [AISessionEvent] {
+        try events(from: eventStatement(sessionID: sessionID, in: database))
+    }
+
+    private func eventStatement(sessionID: UUID, in database: AIDatabase, metadataOnly: Bool = false) throws -> AIStatement {
+        let filter = metadataOnly ? """
+        AND event_type IN ('session_created','permission_changed','model_selected',
+                           'context_configured','profile_context_configured','context_projected')
+        """ : ""
         let statement = try database.prepare("""
         SELECT event_id, session_id, sequence, timestamp, event_type, turn_id, request_id, payload_version, payload_json
-        FROM events WHERE session_id=? ORDER BY sequence;
+        FROM events WHERE session_id=? \(filter) ORDER BY sequence;
         """)
         try statement.bind(sessionID.uuidString, at: 1)
-        return try events(from: statement)
+        return statement
     }
 
     private func maxSequence(_ sessionID: UUID, in database: AIDatabase) throws -> Int64 {
@@ -1439,7 +1506,30 @@ actor AISessionStore {
         return statement.text(0)
     }
 
-    private func snapshot(_ sessionID: UUID, in database: AIDatabase) throws -> AISessionSnapshot {
+    private func transcriptMessage(_ event: AISessionEvent) throws -> ChatMessage? {
+        var message: ChatMessage
+        switch event.type {
+        case .toolResult:
+            let payload = try decodeJSON(AIToolResultEventPayload.self, event.payload)
+            message = ChatMessage(id: payload.messageID, role: "tool", content: payload.content,
+                                  name: payload.name, toolCallID: payload.callID, commandResult: payload.commandResult)
+        case .userMessage, .assistantMessage, .migrationImported:
+            switch try decodeJSON(AISessionEventPayload.self, event.payload) {
+            case .userMessage(let id, let content):
+                message = ChatMessage(id: id, role: "user", content: content)
+            case .assistantMessage(let id, let stored), .legacyMessage(let id, let stored):
+                message = stored.message
+                message.id = id
+            default: return nil
+            }
+        default: return nil
+        }
+        message.turnID = event.turnID
+        message.requestID = event.requestID
+        return message
+    }
+
+    private func snapshot(_ sessionID: UUID, in database: AIDatabase, metadataOnly: Bool = false) throws -> AISessionSnapshot {
         let statement = try database.prepare("""
         SELECT target_json, permission, permission_version, profile_id, configuration_by_profile_json,
                revision, context_revision, updated_at, parent_session_id, fork_sequence
@@ -1456,7 +1546,7 @@ actor AISessionStore {
         }
         let profileID = try optionalEventID(statement.text(3))
         let configuration = configs[profileID?.uuidString ?? "current"] ?? .standard
-        let events = try events(sessionID: sessionID, in: database)
+        let events = try events(from: eventStatement(sessionID: sessionID, in: database, metadataOnly: metadataOnly))
         var messages: [ChatMessage] = []
         var messageIndexes: [UUID: Int] = [:]
         var turnStates: [UUID: String] = [:]
@@ -1475,47 +1565,15 @@ actor AISessionStore {
                     projectedProfileID = createdProfileID
                     projectedConfiguration = configs[createdProfileID?.uuidString ?? "current"] ?? .standard
                 }
-            case .userMessage:
-                if let payload = try? decodeJSON(AISessionEventPayload.self, event.payload),
-                   case .userMessage(let id, let content) = payload {
-                    var message = ChatMessage(id: id, role: "user", content: content)
-                    message.turnID = event.turnID
+            case .userMessage, .assistantMessage, .migrationImported, .toolResult:
+                guard let message = try transcriptMessage(event) else { continue }
+                if event.type == .toolResult, let index = messages.firstIndex(where: {
+                    $0.role == "tool" && $0.turnID == event.turnID &&
+                    $0.requestID == event.requestID && $0.toolCallID == message.toolCallID
+                }) {
+                    messages[index] = message
+                } else {
                     upsertMessage(message, in: &messages, indexes: &messageIndexes)
-                }
-            case .assistantMessage, .migrationImported:
-                if let payload = try? decodeJSON(AISessionEventPayload.self, event.payload) {
-                    switch payload {
-                    case .assistantMessage(let id, let stored), .legacyMessage(let id, let stored):
-                        var message = stored.message
-                        message.id = id
-                        message.turnID = event.turnID
-                        message.requestID = event.requestID
-                        upsertMessage(message, in: &messages, indexes: &messageIndexes)
-                    default: break
-                    }
-                }
-            case .toolResult:
-                if let payload = try? decodeJSON(AIToolResultEventPayload.self, event.payload) {
-                    var message = ChatMessage(
-                        id: payload.messageID,
-                        role: "tool",
-                        content: payload.content,
-                        name: payload.name,
-                        toolCallID: payload.callID
-                    )
-                    message.commandResult = payload.commandResult
-                    message.turnID = event.turnID
-                    message.requestID = event.requestID
-                    if let index = messages.firstIndex(where: {
-                        $0.role == "tool" &&
-                            $0.turnID == event.turnID &&
-                            $0.requestID == event.requestID &&
-                            $0.toolCallID == payload.callID
-                    }) {
-                        messages[index] = message
-                    } else {
-                        upsertMessage(message, in: &messages, indexes: &messageIndexes)
-                    }
                 }
             case .turnStarted:
                 if let turnID = event.turnID { turnStates[turnID] = "open" }

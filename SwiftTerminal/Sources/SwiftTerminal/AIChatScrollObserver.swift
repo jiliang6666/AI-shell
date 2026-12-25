@@ -20,8 +20,9 @@ struct AIChatScrollTracking {
 /// following. Document growth by itself must not be mistaken for user scrolling.
 struct AIChatScrollObserver: NSViewRepresentable {
     var onFollowingChanged: (Bool) -> Void
+    var onScrollTowardHistory: (Bool) -> Bool
 
-    func makeCoordinator() -> Coordinator { Coordinator(onChange: onFollowingChanged) }
+    func makeCoordinator() -> Coordinator { Coordinator(observer: self) }
 
     func makeNSView(context: Context) -> Probe {
         let probe = Probe()
@@ -30,7 +31,7 @@ struct AIChatScrollObserver: NSViewRepresentable {
     }
 
     func updateNSView(_ view: Probe, context: Context) {
-        context.coordinator.onChange = onFollowingChanged
+        context.coordinator.observer = self
         context.coordinator.attach(to: view.enclosingScrollView)
     }
 
@@ -43,14 +44,15 @@ struct AIChatScrollObserver: NSViewRepresentable {
 
     @MainActor
     final class Coordinator {
-        var onChange: (Bool) -> Void
+        var observer: AIChatScrollObserver
         private weak var scrollView: NSScrollView?
         private var observers: [NSObjectProtocol] = []
         private var tracking = AIChatScrollTracking()
-        private var liveScrolling = false
+        private var liveOffset: CGFloat?
+        private var requestedHistory = false
         private var lastReported = true
 
-        init(onChange: @escaping (Bool) -> Void) { self.onChange = onChange }
+        init(observer: AIChatScrollObserver) { self.observer = observer }
 
         func attach(to scrollView: NSScrollView?) {
             guard let scrollView, self.scrollView !== scrollView else { return }
@@ -75,21 +77,33 @@ struct AIChatScrollObserver: NSViewRepresentable {
             observers.removeAll()
             scrollView = nil
             tracking = AIChatScrollTracking()
+            liveOffset = nil
+            requestedHistory = false
             lastReported = true
         }
 
         private func didScroll(_ notification: Notification.Name) {
             guard let scrollView, let document = scrollView.documentView else { return }
-            if notification == NSScrollView.willStartLiveScrollNotification { liveScrolling = true }
+            let offset = scrollView.contentView.bounds.minY
+            if notification == NSScrollView.willStartLiveScrollNotification {
+                liveOffset = offset
+                requestedHistory = false
+            } else if notification == NSScrollView.didLiveScrollNotification || notification == NSScrollView.didEndLiveScrollNotification,
+                      let previous = liveOffset {
+                liveOffset = offset
+                if !requestedHistory, offset < previous {
+                    requestedHistory = observer.onScrollTowardHistory(offset <= 1)
+                }
+            }
             let follows = tracking.update(documentHeight: document.bounds.height,
                 viewportHeight: scrollView.contentView.bounds.height,
-                offset: scrollView.contentView.bounds.minY, userDriven: liveScrolling)
-            if notification == NSScrollView.didEndLiveScrollNotification { liveScrolling = false }
+                offset: offset, userDriven: liveOffset != nil)
+            if notification == NSScrollView.didEndLiveScrollNotification { liveOffset = nil }
             guard follows != lastReported else { return }
             lastReported = follows
             Task { @MainActor [weak self, weak scrollView] in
                 guard let self, let scrollView, self.scrollView === scrollView else { return }
-                self.onChange(follows)
+                self.observer.onFollowingChanged(follows)
             }
         }
     }

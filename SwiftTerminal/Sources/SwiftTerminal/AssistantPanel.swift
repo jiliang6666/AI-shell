@@ -12,6 +12,7 @@ struct AssistantPanel: View {
     @State private var showModelPicker = false
     @State private var showHistory = false
     @State private var followsOutput = true
+    @State private var visibleMessageID: UUID?
 
     init(
         targetHost: SSHHost?,
@@ -176,12 +177,26 @@ struct AssistantPanel: View {
                     }
                     Color.clear.frame(height: 1).id("chat.bottom")
                 }
-                .background(AIChatScrollObserver { followsOutput = $0 })
+                .scrollTargetLayout()
+                .background(AIChatScrollObserver(
+                    onFollowingChanged: { followsOutput = $0 },
+                    onScrollTowardHistory: prefetchHistory
+                ))
                 .padding(14)
+            }
+            .scrollPosition(id: $visibleMessageID, anchor: .top)
+            .overlay(alignment: .top) {
+                if model.isLoadingOlderMessages {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(6)
+                        .background(.regularMaterial, in: Circle())
+                        .allowsHitTesting(false)
+                }
             }
             .background(Color(nsColor: .windowBackgroundColor))
             .onAppear { proxy.scrollTo("chat.bottom", anchor: .bottom) }
-            .onChange(of: model.messages.count) { _, _ in
+            .onChange(of: model.messages.last?.id) { _, _ in
                 if model.messages.last?.role == "user" { followsOutput = true }
                 if followsOutput { proxy.scrollTo("chat.bottom", anchor: .bottom) }
             }
@@ -199,6 +214,13 @@ struct AssistantPanel: View {
                 if followsOutput { proxy.scrollTo("chat.bottom", anchor: .bottom) }
             }
         }
+    }
+
+    private func prefetchHistory(atTop: Bool) -> Bool {
+        guard model.hasOlderMessages, !model.isLoadingOlderMessages, !model.messages.isEmpty,
+              atTop || model.messages.prefix(6).contains(where: { $0.id == visibleMessageID }) else { return false }
+        model.loadOlderMessages()
+        return true
     }
 
     @ViewBuilder

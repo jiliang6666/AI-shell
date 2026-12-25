@@ -21,6 +21,32 @@ struct TerminalSession: Identifiable {
     }
 }
 
+struct ShellWindowHistory {
+    private struct Entry {
+        let id: UUID
+        let hostID: UUID?
+        let workingDirectory: String?
+    }
+
+    private var closed: [Entry] = []
+    var retainedIDs: Set<UUID> { Set(closed.map(\.id)) }
+
+    func terminalIDs(including sessions: [TerminalSession]) -> Set<UUID> {
+        retainedIDs.union(sessions.map(\.id))
+    }
+
+    mutating func retain(_ session: TerminalSession) {
+        closed.append(Entry(id: session.id, hostID: session.host?.id, workingDirectory: session.startingDirectory))
+    }
+
+    mutating func reopenID(host: SSHHost?, workingDirectory: String?) -> UUID? {
+        guard let index = closed.lastIndex(where: {
+            $0.hostID == host?.id && (host != nil || $0.workingDirectory == workingDirectory)
+        }) else { return nil }
+        return closed.remove(at: index).id
+    }
+}
+
 enum WorkspacePage: String, CaseIterable, Identifiable {
     case terminal, files, commands, smb, history
 
@@ -160,7 +186,7 @@ enum WorkspaceWindowGeometry {
 }
 
 @MainActor
-private final class AssistantModelRegistry {
+final class AssistantModelRegistry {
     static let shared = AssistantModelRegistry()
     private var models: [UUID: TerminalAIModel] = [:]
 
@@ -178,11 +204,17 @@ private final class AssistantModelRegistry {
         for model in models.values { model.reloadProfilesFromStore() }
     }
 
-    func deleteHistory(for terminalID: UUID) async throws {
-        await models[terminalID]?.prepareForTerminalDeletion()
-        defer { models.removeValue(forKey: terminalID) }
-        try await AISessionCoordinator.shared.deleteTerminalHistory(terminalID: terminalID)
-        try ExecutionHistoryStore.deleteHistory(terminalSessionID: terminalID)
+    func closeWindowTerminals(_ ids: Set<UUID>) {
+        let closing = ids.compactMap { models.removeValue(forKey: $0) }
+        AISessionCoordinator.shared.clearWindowHistory(terminalIDs: ids, models: closing)
+    }
+
+    func detachTerminal(_ terminalID: UUID) {
+        guard let model = models[terminalID] else { return }
+        if model.isWorking || model.isWaitingForUser { model.stop() }
+        model.terminalCommandRunner = nil
+        model.terminalBindingProvider = nil
+        model.refreshTerminalBinding()
     }
 }
 
@@ -270,7 +302,7 @@ struct TerminalWorkspace: View {
     @State private var sshConnectionStates: [UUID: SSHConnectionState] = [:]
     @State private var sessionRestartTokens: [UUID: Int] = [:]
     @State private var assistantModels = AssistantModelRegistry.shared
-    @State private var closingSessionIDs = Set<UUID>()
+    @State private var windowHistory = ShellWindowHistory()
     @State private var quickCommandRunningIDs = Set<UUID>()
     @State private var quickCommandNotices: [QuickCommandDurationNotice] = []
     @State private var showCommandPalette = false
@@ -335,7 +367,7 @@ struct TerminalWorkspace: View {
                 value: quickCommandNotices.map(\.id)
             )
             .focusedSceneValue(\.terminalActionsAvailable, !isSMBTarget && page == .terminal && selectedSession != nil)
-            .background(WorkspaceWindowReader { window in
+            .background(WorkspaceWindowReader(terminalIDs: windowHistory.terminalIDs(including: sessions)) { window in
                 workspaceWindowNumber = window.windowNumber
                 if page == .terminal, !isSMBTarget,
                    let id = selectedSessionID,
@@ -414,11 +446,6 @@ struct TerminalWorkspace: View {
                 if case .smb(let id) = sidebarSelection, !workspaceData.smbMounts.contains(where: { $0.id == id }) {
                     sidebarSelection = .page(.smb); page = .smb
                 }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .terminalHistoryDeleted)) { notification in
-                guard let id = notification.object as? UUID,
-                      let session = sessions.first(where: { $0.id == id }) else { return }
-                removeClosedSession(session)
             }
     }
 
@@ -977,7 +1004,7 @@ struct TerminalWorkspace: View {
 
     private func runQuickCommand(_ command: String) -> String? {
         guard !isSMBTarget, let session = selectedSession else { return "请先选择一个终端。" }
-        guard !closingSessionIDs.contains(session.id), !quickCommandRunningIDs.contains(session.id) else {
+        guard !quickCommandRunningIDs.contains(session.id) else {
             return "当前终端的命令仍在运行，请稍后再试。"
         }
         guard let live = terminalViews.liveTerminal(for: session.id), let terminal = live.view.terminal else {
@@ -1233,7 +1260,7 @@ struct TerminalWorkspace: View {
         .onTapGesture { sidebarSelectionChanged(to: tag) }
         .onHover { hovering in hoveredSessionID = hovering ? session.id : (hoveredSessionID == session.id ? nil : hoveredSessionID) }
         .contextMenu {
-            Button("删除终端及聊天记录", role: .destructive) { closeSession(session) }
+            Button("关闭标签") { closeSession(session) }
         }
     }
 
@@ -1303,7 +1330,6 @@ struct TerminalWorkspace: View {
                 quote: $pendingQuote
             )
             .id(session.id)
-            .disabled(closingSessionIDs.contains(session.id))
         } else {
             ContentUnavailableView(
                 "没有打开的会话",
@@ -1718,7 +1744,8 @@ struct TerminalWorkspace: View {
             focusTerminal(existing.id)
             return
         }
-        let session = TerminalSession(host: host, startingDirectory: workingDirectory)
+        let id = windowHistory.reopenID(host: host, workingDirectory: workingDirectory) ?? UUID()
+        let session = TerminalSession(id: id, host: host, startingDirectory: workingDirectory)
         sessions.append(session)
         selectedSessionID = session.id
         page = .terminal
@@ -1783,22 +1810,9 @@ struct TerminalWorkspace: View {
     }
 
     private func closeSession(_ session: TerminalSession) {
-        guard !closingSessionIDs.contains(session.id) else { return }
-        closingSessionIDs.insert(session.id)
-        removeClosedSession(session)
-        Task { @MainActor in
-            defer { closingSessionIDs.remove(session.id) }
-            do {
-                try await assistantModels.deleteHistory(for: session.id)
-                NotificationCenter.default.post(name: .terminalHistoryDeleted, object: session.id)
-            } catch {
-                errorMessage = "终端已关闭，但聊天记录删除失败：\(error.localizedDescription)"
-            }
-        }
-    }
-
-    private func removeClosedSession(_ session: TerminalSession) {
         guard let index = sessions.firstIndex(where: { $0.id == session.id }) else { return }
+        windowHistory.retain(session)
+        assistantModels.detachTerminal(session.id)
         if splitSessionID == session.id { splitSessionID = nil }
         if hoveredSessionID == session.id { hoveredSessionID = nil }
         sessions.remove(at: index)
@@ -1820,14 +1834,26 @@ struct TerminalWorkspace: View {
 }
 
 private struct WorkspaceWindowReader: NSViewRepresentable {
+    let terminalIDs: Set<UUID>
     let onWindow: (NSWindow) -> Void
-    func makeNSView(context: Context) -> Reader { let reader = Reader(); reader.onWindow = onWindow; return reader }
-    func updateNSView(_ view: Reader, context: Context) { view.onWindow = onWindow }
+    func makeNSView(context: Context) -> Reader {
+        let reader = Reader()
+        reader.terminalIDs = terminalIDs
+        reader.onWindow = onWindow
+        return reader
+    }
+    func updateNSView(_ view: Reader, context: Context) {
+        view.onWindow = onWindow
+        guard view.terminalIDs != terminalIDs else { return }
+        view.terminalIDs = terminalIDs
+        if let window = view.window { WorkspaceWindowCoordinator.shared.updateTerminals(terminalIDs, in: window) }
+    }
     final class Reader: NSView {
+        var terminalIDs = Set<UUID>()
         var onWindow: ((NSWindow) -> Void)?
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            if let window { WorkspaceWindowCoordinator.shared.register(window) }
+            if let window { WorkspaceWindowCoordinator.shared.register(window, terminalIDs: terminalIDs) }
             if let window { DispatchQueue.main.async { [weak self, weak window] in if let window { self?.onWindow?(window) } } }
         }
     }

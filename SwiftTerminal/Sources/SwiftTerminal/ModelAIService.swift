@@ -499,6 +499,12 @@ struct PendingUserInput: Identifiable, Equatable, Sendable {
 @MainActor
 final class TerminalAIModel: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
+    @Published private(set) var isLoadingOlderMessages = false
+    private var olderMessageCursor: Int64?
+    private var historyTask: Task<Void, Never>?
+    private var contextPrefix: [ChatMessage] = []
+    var hasOlderMessages: Bool { olderMessageCursor != nil }
+    private var contextMessages: [ChatMessage] { contextPrefix + messages }
     private var transcriptPresentation = AIChatTranscriptPresentation()
     var presentedMessages: [AIChatMessageRow] { transcriptPresentation.project(messages) }
     @Published var draft = ""
@@ -597,7 +603,7 @@ final class TerminalAIModel: ObservableObject {
         return "用户已在 SSH 终端「\(target.displayName)」切换到「\(remoteWorkingDirectory)」。读取、搜索和新建相对路径文件时优先使用这个当前目录（或基于它的明确绝对路径），不要默认去主目录或之前访问过的目录；终端再次 cd 后以最新目录为准。"
     }
     private var modelVisibleMessages: [ChatMessage] {
-        let visible = messages.filter { !summarizedMessageIDs.contains($0.id) }.map { message in
+        let visible = contextMessages.filter { !summarizedMessageIDs.contains($0.id) }.map { message in
             guard message.role == "tool", let content = message.content else { return message }
             var projected = message
             projected.content = AIToolOutputLimiter.modelProjection(content)
@@ -668,7 +674,7 @@ final class TerminalAIModel: ObservableObject {
         contextComponentEstimates.reduce(0) { $0 + $1.tokens }
     }
     private func estimatedContextInputTokens(summary: String, summarizedIDs: Set<UUID>) -> Int64 {
-        let visible = messages.filter { !summarizedIDs.contains($0.id) }.map { message -> ChatMessage in
+        let visible = contextMessages.filter { !summarizedIDs.contains($0.id) }.map { message -> ChatMessage in
             guard message.role == "tool", let content = message.content else { return message }
             var projected = message
             projected.content = AIToolOutputLimiter.modelProjection(content)
@@ -741,7 +747,6 @@ final class TerminalAIModel: ObservableObject {
     private let modelProfileStore: ModelProfileStore
     private let httpTransport: any AIHTTPStreamTransport
     private let retrySleeper: @Sendable (TimeInterval) async throws -> Void
-    private let archiveLoader: @MainActor () -> [ConversationRecord]
     private let archiveWriter: @MainActor (ConversationRecord) -> Void
     private let workspaceLoader: @MainActor () -> WorkspaceData
     private var activeNativeMutationCallID: String?
@@ -777,7 +782,7 @@ final class TerminalAIModel: ObservableObject {
         retrySleeper: @escaping @Sendable (TimeInterval) async throws -> Void = { delay in
             try await Task.sleep(for: .seconds(delay))
         },
-        archiveLoader: @escaping @MainActor () -> [ConversationRecord] = { ConversationArchive.loadAll() },
+        archiveLoader: @escaping @MainActor () -> [ConversationRecord] = { [] },
         archiveWriter: @escaping @MainActor (ConversationRecord) -> Void = { ConversationArchive.save($0) },
         workspaceLoader: @escaping @MainActor () -> WorkspaceData = { WorkspaceDataStore.load() }
     ) {
@@ -788,12 +793,11 @@ final class TerminalAIModel: ObservableObject {
         self.modelProfileStore = modelProfileStore
         self.httpTransport = httpTransport
         self.retrySleeper = retrySleeper
-        self.archiveLoader = archiveLoader
         self.archiveWriter = archiveWriter
         self.workspaceLoader = workspaceLoader
         let savedConversation = archiveLoader().first { $0.terminalSessionID == terminalSessionID }
         conversationID = requestedConversationID ?? savedConversation?.id ?? UUID()
-        messages = savedConversation?.messages ?? []
+        messages = Array((savedConversation?.messages ?? []).suffix(20))
         let loadedProfiles: [ModelProfile]
         let profileLoadError: Error?
         do {
@@ -812,11 +816,18 @@ final class TerminalAIModel: ObservableObject {
             guard let self, let preference = preferences[self.permissionScope] else { return }
             self.applyPermissionPreference(preference)
         }
+        let windowCleanup = sessionCoordinator.windowCleanup
         sessionLoadTask = Task { [weak self] in
+            await windowCleanup?.value
+            guard !Task.isCancelled else { return }
             guard let self else { return }
             let coordinator = sessionCoordinator
             await coordinator.bootstrap()
             if let bootstrapError = coordinator.bootstrapErrorMessage {
+                if coordinator === AISessionCoordinator.shared,
+                   let legacy = ConversationArchive.loadAll().first(where: { $0.terminalSessionID == terminalSessionID }) {
+                    messages = Array(legacy.messages.suffix(20))
+                }
                 errorMessage = "会话存储初始化失败；旧历史保持只读，AI 暂不可用。\(bootstrapError)"
                 return
             }
@@ -828,7 +839,7 @@ final class TerminalAIModel: ObservableObject {
             )
             let existing: AISessionSnapshot?
             if savedConversation != nil || requestedConversationID != nil {
-                existing = await coordinator.load(id: conversationID)
+                existing = try? await coordinator.store.history(sessionID: conversationID)
             } else {
                 existing = await coordinator.latest(terminalID: terminalSessionID)
             }
@@ -844,7 +855,7 @@ final class TerminalAIModel: ObservableObject {
             if let session {
                 sessionStoreReady = !coordinator.isReadOnly
                 conversationID = session.id
-                messages = session.messages
+                replaceHistory(with: session)
                 applyPermissionPreference(coordinator.permissionPreferences[permissionScope] ?? AIPermissionPreference())
                 contextConfiguration = session.configuration
                 contextSummary = session.contextSummary
@@ -869,9 +880,46 @@ final class TerminalAIModel: ObservableObject {
         }
     }
 
-    private func restoreUsage(for turnIDs: Set<UUID>, coordinator: AISessionCoordinator) async {
+    private func replaceHistory(with session: AISessionSnapshot?) {
+        historyTask?.cancel()
+        historyTask = nil
+        isLoadingOlderMessages = false
+        contextPrefix.removeAll()
+        olderMessageCursor = session?.olderMessageCursor
+        messages = session?.messages ?? []
+    }
+
+    func loadOlderMessages() {
+        guard let cursor = olderMessageCursor, !isLoadingOlderMessages, !isDeletingTerminal else { return }
+        let sessionID = conversationID
+        isLoadingOlderMessages = true
+        historyTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if !Task.isCancelled { isLoadingOlderMessages = false }
+            }
+            do {
+                let page = try await sessionCoordinator.store.historyPage(
+                    sessionID: sessionID, before: cursor, excluding: messages)
+                guard !Task.isCancelled, conversationID == sessionID else { return }
+                olderMessageCursor = page.beforeSequence
+                let loadedIDs = Set(page.messages.map(\.id))
+                contextPrefix.removeAll { loadedIDs.contains($0.id) }
+                messages.insert(contentsOf: page.messages, at: 0)
+                let turns = Set(page.messages.compactMap(\.turnID)).subtracting(usageAggregators.keys)
+                await restoreUsage(for: turns, coordinator: sessionCoordinator, restoreMeasurement: false)
+            } catch {
+                if !Task.isCancelled { errorMessage = "更早的消息读取失败，请上滑重试。" }
+            }
+        }
+    }
+
+    private func restoreUsage(for turnIDs: Set<UUID>, coordinator: AISessionCoordinator, restoreMeasurement: Bool = true) async {
+        let sessionID = conversationID
         for id in turnIDs {
-            guard let aggregate = try? await coordinator.store.usageForTurn(sessionID: conversationID, turnID: id) else { continue }
+            guard !Task.isCancelled else { return }
+            guard let aggregate = try? await coordinator.store.usageForTurn(sessionID: sessionID, turnID: id) else { continue }
+            guard !Task.isCancelled, sessionID == conversationID else { return }
             var restored = AIUsageAggregator()
             for envelope in aggregate.envelopes { restored.add(envelope) }
             usageAggregators[id] = restored
@@ -880,7 +928,8 @@ final class TerminalAIModel: ObservableObject {
         }
         // The window usage is only known to the provider, so it is read back
         // from the stored usage of the newest request of this session.
-        if let measured = try? await coordinator.store.latestContextUsage(sessionID: conversationID) {
+        if restoreMeasurement, let measured = try? await coordinator.store.latestContextUsage(sessionID: sessionID),
+           !Task.isCancelled, sessionID == conversationID {
             latestContextMeasurement = measured
         }
     }
@@ -1048,6 +1097,12 @@ final class TerminalAIModel: ObservableObject {
         }
     }
 
+    private func restoreContextPrefix(from session: AISessionSnapshot) {
+        guard hasOlderMessages, session.id == conversationID else { return }
+        let visibleIDs = Set(messages.map(\.id))
+        contextPrefix = session.messages.filter { !visibleIDs.contains($0.id) }
+    }
+
     @discardableResult
     func compactContext(manual: Bool = true) async -> AICommandResult {
         guard manual ? (!isWorking && !isSubmitting && !isWaitingForUser) : isWorking else {
@@ -1058,6 +1113,7 @@ final class TerminalAIModel: ObservableObject {
         let sessionBefore: AISessionSnapshot
         do {
             sessionBefore = try await store.load(sessionID: conversationID)
+            restoreContextPrefix(from: sessionBefore)
         } catch {
             return .noChange("无法读取会话状态，压缩已取消。")
         }
@@ -1423,6 +1479,7 @@ final class TerminalAIModel: ObservableObject {
             var accepted = false
             for _ in 0..<2 {
                 let current = try await coordinator.store.load(sessionID: conversationID)
+                restoreContextPrefix(from: current)
                 do {
                     _ = try await coordinator.store.append(events, expectedRevision: current.revision)
                     accepted = true
@@ -1933,7 +1990,7 @@ final class TerminalAIModel: ObservableObject {
         steeringInterruptRequested = false
         steeringTurnID = nil
         pendingInputs.removeAll()
-        let tasks = [requestTask, executionTask, archiveTask, sessionLoadTask, streamFlushTask].compactMap { $0 }
+        let tasks = [requestTask, executionTask, archiveTask, sessionLoadTask, streamFlushTask, historyTask].compactMap { $0 }
         turnID = UUID()
         tasks.forEach { $0.cancel() }
         for task in tasks { await task.value }
@@ -1952,7 +2009,7 @@ final class TerminalAIModel: ObservableObject {
         isExecutingMCPCall = false
         isWorking = false
         sessionStoreReady = false
-        messages.removeAll()
+        replaceHistory(with: nil)
         contextSummary = nil
         summarizedMessageIDs.removeAll()
         usageAggregators.removeAll()
@@ -2092,7 +2149,7 @@ final class TerminalAIModel: ObservableObject {
         steeringInterruptRequested = false
         steeringTurnID = nil
         pendingInputs.removeAll()
-        messages.removeAll()
+        replaceHistory(with: nil)
         archiveTask?.cancel()
         conversationID = UUID()
         sessionStoreReady = false
@@ -2143,7 +2200,7 @@ final class TerminalAIModel: ObservableObject {
             await coordinator.bootstrap()
             guard !Task.isCancelled, !isDeletingTerminal,
                   coordinator.bootstrapErrorMessage == nil,
-                  let snapshot = await coordinator.load(id: id) else {
+                  let snapshot = try? await coordinator.store.history(sessionID: id) else {
                 guard !Task.isCancelled else { return }
                 errorMessage = "会话读取失败；聊天内容保持不变，AI 暂不可用。"
                 return
@@ -2165,7 +2222,7 @@ final class TerminalAIModel: ObservableObject {
             latestContextMeasurement = nil
             conversationID = id
             sessionStoreReady = !coordinator.isReadOnly
-            messages = snapshot.messages
+            replaceHistory(with: snapshot)
             if let profileID = snapshot.modelProfileID {
                 if let restoredProfile = profiles.first(where: { $0.id == profileID }) {
                     profile = restoredProfile
@@ -3418,6 +3475,7 @@ final class TerminalAIModel: ObservableObject {
     }
 
     private func summarizeHistory(owner: AIRequestOwner, manual: Bool, closedTurnIDs: Set<UUID>) async -> HistorySummary? {
+        let messages = contextMessages
         var orderedTurnIDs: [UUID] = []
         var seenTurnIDs = Set<UUID>()
         for message in messages {

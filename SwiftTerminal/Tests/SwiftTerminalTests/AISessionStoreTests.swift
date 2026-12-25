@@ -1,6 +1,69 @@
+import AppKit
 import Foundation
 import Testing
 @testable import SwiftTerminal
+
+@Test("Terminal history restores the latest page, prepends older pages and resets on switch")
+@MainActor
+func terminalHistoryPagination() async throws {
+    _ = NSApplication.shared
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("AIHistory-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = AISessionStore(directory: root)
+    let terminalID = UUID()
+    let target = AITargetSnapshot(hostID: nil, terminalSessionID: terminalID, workingDirectory: nil, displayName: "本机")
+    let session = try await store.create(target: target, modelProfileID: nil)
+    let events = (1...45).map { number in
+        AINewSessionEvent(sessionID: session.id, type: .userMessage,
+            payload: AISessionEventPayload.userMessage(messageID: UUID(), content: String(number)).data)
+    }
+    _ = try await store.append(events, expectedRevision: session.revision)
+    let coordinator = AISessionCoordinator(store: store,
+        legacyArchiveURL: root.appendingPathComponent("legacy.json"), resumeExecutionHistory: {})
+    let server = try RecordingInteropServer()
+    let port = try server.start()
+    defer { server.stop() }
+    let profiles = ModelProfileStore(directory: root.appendingPathComponent("profiles"))
+    let profile = ModelProfile(name: "分页测试", baseURL: "http://127.0.0.1:\(port)/v1",
+                               model: "fixture", apiKey: "fixture", contextWindow: 100_000)
+    try profiles.saveAll([profile], activeID: profile.id)
+    let model = TerminalAIModel(terminalSessionID: terminalID, modelProfileStore: profiles,
+                                sessionCoordinator: coordinator, archiveWriter: { _ in })
+    func waitForMessages(_ count: Int) async throws {
+        for _ in 0..<200 {
+            if model.messages.count == count && !model.isLoadingOlderMessages { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        Issue.record("Expected \(count) messages, got \(model.messages.count)")
+    }
+    try await waitForMessages(20)
+    #expect(model.messages.compactMap(\.content) == (26...45).map(String.init))
+    #expect(model.hasOlderMessages)
+    model.loadOlderMessages()
+    model.loadOlderMessages()
+    try await waitForMessages(40)
+    #expect(model.messages.compactMap(\.content) == (6...45).map(String.init))
+    model.loadOlderMessages()
+    try await waitForMessages(45)
+    #expect(model.messages.compactMap(\.content) == (1...45).map(String.init))
+    #expect(!model.hasOlderMessages)
+    let empty = try await store.create(target: target, modelProfileID: nil)
+    model.loadConversation(id: empty.id)
+    try await waitForMessages(0)
+    #expect(!model.hasOlderMessages)
+    model.loadConversation(id: session.id)
+    try await waitForMessages(20)
+    #expect(model.messages.compactMap(\.content) == (26...45).map(String.init))
+    #expect(await model.send("继续"))
+    await model.waitForCurrentTurnCompletion()
+    let body = try #require(server.receivedBodies.first)
+    let request = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+    let sent = try #require(request["messages"] as? [[String: Any]])
+    let inputs = sent.filter { $0["role"] as? String == "user" }.compactMap { $0["content"] as? String }
+    #expect(inputs == (1...45).map(String.init) + ["继续"])
+    #expect(model.messages.first?.content == "26")
+    #expect(model.hasOlderMessages)
+}
 
 private func makeLegacyFile(in directory: URL, isoDates: Bool = true) throws -> URL {
     let message = ChatMessage(role: "user", content: "检查磁盘")

@@ -3,10 +3,14 @@ import AppKit
 /// Owns Dock reopening without retaining closed SwiftUI scenes or their terminals.
 @MainActor
 final class WorkspaceWindowCoordinator: NSObject {
-    static let shared = WorkspaceWindowCoordinator()
+    static let shared = WorkspaceWindowCoordinator(onLastTerminalClose: { ids in
+        AssistantModelRegistry.shared.closeWindowTerminals(ids)
+    })
     static let sceneID = "terminal-workspace"
 
     private let windows = NSHashTable<NSWindow>.weakObjects()
+    private var terminalIDsByWindow: [ObjectIdentifier: Set<UUID>] = [:]
+    private let onLastTerminalClose: (Set<UUID>) -> Void
     private let orderedWindows: @MainActor () -> [NSWindow]
     private let activateApplication: @MainActor () -> Void
     private let presentWindow: @MainActor (NSWindow) -> Void
@@ -21,8 +25,10 @@ final class WorkspaceWindowCoordinator: NSObject {
             NSApp.activate(ignoringOtherApps: true)
         },
         presentWindow: @escaping @MainActor (NSWindow) -> Void = WorkspaceWindowCoordinator.present,
-        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        onLastTerminalClose: @escaping (Set<UUID>) -> Void = { _ in }
     ) {
+        self.onLastTerminalClose = onLastTerminalClose
         self.orderedWindows = orderedWindows
         self.activateApplication = activateApplication
         self.presentWindow = presentWindow
@@ -42,9 +48,15 @@ final class WorkspaceWindowCoordinator: NSObject {
         openWindow = action
     }
 
-    func register(_ window: NSWindow) {
+    func register(_ window: NSWindow, terminalIDs: Set<UUID> = []) {
         windows.add(window)
+        terminalIDsByWindow[ObjectIdentifier(window)] = terminalIDs
         openRequestedAt = nil
+    }
+
+    func updateTerminals(_ ids: Set<UUID>, in window: NSWindow) {
+        guard windows.contains(window) else { return }
+        terminalIDsByWindow[ObjectIdentifier(window)] = ids
     }
 
     /// Returns false only before SwiftUI has supplied its scene-opening action,
@@ -73,8 +85,13 @@ final class WorkspaceWindowCoordinator: NSObject {
     }
 
     @objc private func windowWillClose(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow else { return }
+        guard let window = notification.object as? NSWindow,
+              var closed = terminalIDsByWindow.removeValue(forKey: ObjectIdentifier(window)) else { return }
         windows.remove(window)
+        for remaining in windows.allObjects {
+            closed.subtract(terminalIDsByWindow[ObjectIdentifier(remaining)] ?? [])
+        }
+        if !closed.isEmpty { onLastTerminalClose(closed) }
     }
 
     static func present(_ window: NSWindow) {

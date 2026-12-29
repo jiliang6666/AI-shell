@@ -873,7 +873,7 @@ struct TerminalWorkspace: View {
             CommandPaletteEntry(
                 id: "action.transfers",
                 title: "传输队列",
-                subtitle: fileTransfers.activeCount == 0 ? "查看上传和下载任务" : "\(fileTransfers.activeCount) 个任务正在进行",
+                subtitle: fileTransfers.activeCount == 0 ? "查看文件传输任务" : "\(fileTransfers.activeCount) 个任务正在进行",
                 systemImage: "arrow.up.arrow.down.circle",
                 group: "操作",
                 keywords: ["transfer", "upload", "download", "上传", "下载"],
@@ -1296,8 +1296,9 @@ struct TerminalWorkspace: View {
                     } else if isSMBTarget {
                         ContentUnavailableView("请选择或添加 SMB 共享", systemImage: "externaldrive")
                     } else {
-                        FileBrowserPanel(
+                        DualFileBrowser(
                             host: selectedSession?.host,
+                            hosts: hosts,
                             showHiddenFiles: preferences.showHiddenFiles
                         ) { pendingQuote = $0 }
                             .id(fileBrowserIdentity).background(panelBackground)

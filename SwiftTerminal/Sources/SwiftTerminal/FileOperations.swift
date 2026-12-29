@@ -195,6 +195,16 @@ enum LocalFileOperations {
                 throw FileOperationError.unsupported("不支持复制此类文件：\(source)")
             }
             if fileType == S_IFDIR {
+                if depth == 0 {
+                    let root = URL(fileURLWithPath: source).resolvingSymlinksInPath().standardizedFileURL
+                    let parent = URL(fileURLWithPath: destination).deletingLastPathComponent()
+                        .resolvingSymlinksInPath().standardizedFileURL
+                    var relationship = FileManager.URLRelationship.other
+                    try fileManager.getRelationship(&relationship, ofDirectoryAt: root, toItemAt: parent)
+                    guard relationship == .other else {
+                        throw FileOperationError.invalidName("不能把文件夹复制到它自身或子目录中。")
+                    }
+                }
                 try fileManager.createDirectory(atPath: destination, withIntermediateDirectories: false)
                 destinationCreated = true
                 for name in try fileManager.contentsOfDirectory(atPath: source) {
@@ -299,9 +309,8 @@ enum SFTPService {
     }
 
     static func list(host: SSHHost, path: String) async throws -> [RemoteFileEntry] {
-        let resolved = try await resolve(host: host, path: path)
-        try validateCommandPath(resolved)
-        let output = cleanedOutput(try await run(host: host, commands: "ls -la \(quote(resolved))\nquit\n"))
+        let resolved = try commandPath(path)
+        let output = cleanedOutput(try await run(host: host, commands: "cd \(quote(resolved))\nls -la .\nquit\n"))
         return output.split(whereSeparator: \.isNewline).compactMap { raw in
             let line = String(raw)
             guard line.first == "d" || line.first == "-" || line.first == "l" else { return nil }
@@ -321,7 +330,7 @@ enum SFTPService {
     }
 
     static func read(host: SSHHost, path: String) async throws -> String {
-        let resolved = try await resolve(host: host, path: path)
+        let resolved = try commandPath(path)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("SwiftTerminal-sftp-\(UUID().uuidString)", isDirectory: true)
         try SecureFileIO.ensurePrivateDirectory(tempDir)
@@ -340,12 +349,12 @@ enum SFTPService {
     }
 
     static func makeDirectory(host: SSHHost, path: String) async throws {
-        let resolved = try await resolve(host: host, path: path)
+        let resolved = try commandPath(path)
         _ = try await run(host: host, commands: "mkdir \(quote(resolved))\nquit\n")
     }
 
     static func writeText(_ text: String, host: SSHHost, path: String) async throws {
-        let resolved = try await resolve(host: host, path: path)
+        let resolved = try commandPath(path)
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("SwiftTerminal-sftp-\(UUID().uuidString)", isDirectory: true)
         try SecureFileIO.ensurePrivateDirectory(tempDir)
@@ -356,57 +365,27 @@ enum SFTPService {
     }
 
     static func move(host: SSHHost, path: String, to destination: String) async throws {
-        let resolved = try await resolve(host: host, path: path)
-        let target = try await resolve(host: host, path: destination)
+        let resolved = try commandPath(path)
+        let target = try commandPath(destination)
         _ = try await run(host: host, commands: "rename \(quote(resolved)) \(quote(target))\nquit\n")
     }
 
     static func remove(host: SSHHost, path: String, isDirectory: Bool) async throws {
-        let resolved = try await resolve(host: host, path: path)
+        let resolved = try commandPath(path)
         _ = try await run(host: host, commands: "\(isDirectory ? "rmdir" : "rm") \(quote(resolved))\nquit\n")
-    }
-
-    static func upload(host: SSHHost, localPath: String, directory: String) async throws -> String {
-        try validateCommandPath(localPath)
-        let resolvedDirectory = try await resolve(host: host, path: directory)
-        let name = URL(fileURLWithPath: localPath).lastPathComponent
-        let destination = joined(resolvedDirectory, name)
-        try validateCommandPath(destination)
-        _ = try await run(host: host, commands: "put \(quote(localPath)) \(quote(destination))\nquit\n")
-        return destination
-    }
-
-    static func download(host: SSHHost, path: String, to localPath: String) async throws {
-        let resolved = try await resolve(host: host, path: path)
-        try validateCommandPath(localPath)
-        _ = try await run(host: host, commands: "get \(quote(resolved)) \(quote(localPath))\nquit\n")
     }
 
     static func joined(_ directory: String, _ name: String) -> String {
         directory.hasSuffix("/") ? directory + name : directory + "/" + name
     }
 
-    /// `sftp` does not run a shell, so a leading `~` is expanded here once with
-    /// the account's real home directory instead of being guessed.
-    private static func resolve(host: SSHHost, path: String) async throws -> String {
+    /// Each SFTP process starts in the account's home directory. Anchor
+    /// ~/ paths there without opening a second SSH connection just for pwd.
+    static func commandPath(_ path: String) throws -> String {
         try validateCommandPath(path)
-        guard path == "~" || path.hasPrefix("~/") else { return path }
-        let output = cleanedOutput(try await run(host: host, commands: "pwd\nquit\n"))
-        let prefix = "Remote working directory:"
-        let home = output.split(whereSeparator: \.isNewline)
-            .compactMap { line -> String? in
-                let text = line.trimmingCharacters(in: .whitespaces)
-                guard text.hasPrefix(prefix) else { return nil }
-                let value = text.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
-                return value.isEmpty ? nil : value
-            }
-            .last
-        guard let home else {
-            throw FileOperationError.notFound("无法确认远端主目录，请在路径中填写绝对路径。")
-        }
-        let resolved = path == "~" ? home : home + String(path.dropFirst())
-        try validateCommandPath(resolved)
-        return resolved
+        if path == "~" { return "." }
+        if path.hasPrefix("~/") { return "." + path.dropFirst() }
+        return path
     }
 
     static func validateCommandPath(_ path: String) throws {
@@ -418,7 +397,7 @@ enum SFTPService {
         }
     }
 
-    private static func quote(_ value: String) -> String {
+    static func quote(_ value: String) -> String {
         "\"" + value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
     }
 
@@ -469,20 +448,26 @@ enum SFTPService {
         return .authentication("远端拒绝认证。请在文件页输入该主机的 SSH 密码；若密码确认无误，请检查 NAS 的 SFTP 与账号权限。")
     }
 
-    private static func run(host: SSHHost, commands: String) async throws -> String {
+    static func run(host: SSHHost, commands: String, transfer: Bool = false) async throws -> String {
         let state = SFTPProcessState()
         return try await withTaskCancellationHandler {
             let result = try await Task.detached(priority: .userInitiated) {
             let task = state.process
-            let input = Pipe()
             let output = Pipe()
             task.executableURL = URL(fileURLWithPath: "/usr/bin/sftp")
-            // Batch mode (`-b`) is intentionally avoided: OpenSSH stops using
-            // the askpass helper in that mode, so DSM rejects the connection
-            // before the subsystem starts. Commands are fed through stdin
-            // instead and the interactive prompt echoes are filtered out.
-            task.arguments = try connectionArguments(for: host)
-            task.standardInput = input
+            // Interactive sftp can exit successfully even when a command failed.
+            // OpenSSH takes the first BatchMode setting. Set it before -b so
+            // password askpass still works, while batch failures stop the job.
+            // A large failed tree can need thousands of cleanup commands.
+            // Avoid blocking on stdin while the child blocks on stdout.
+            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("zhanqiao-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: temporary) }
+            let script = temporary.appendingPathComponent("commands.sftp")
+            try SecureFileIO.createExclusivePrivateFile(at: script, contents: Data(commands.utf8))
+            let options = ["-oBatchMode=no", "-b", script.path] + (transfer ? ["-oServerAliveInterval=30", "-oServerAliveCountMax=3"] : [])
+            task.arguments = try options + connectionArguments(for: host)
+            task.standardInput = FileHandle.nullDevice
             task.standardOutput = output
             task.standardError = output
             var transientCredential: URL?
@@ -499,23 +484,29 @@ enum SFTPService {
             task.environment = connectionEnvironment(for: host, askpassEnvironment: askpassEnvironment)
             try state.start()
             let timeoutItem = DispatchWorkItem { state.timeoutIfRunning() }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: timeoutItem)
+            // Large transfers can legitimately exceed the metadata timeout.
+            if !transfer { DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: timeoutItem) }
             defer { timeoutItem.cancel() }
-            try? input.fileHandleForWriting.write(contentsOf: Data(commands.utf8))
-            try? input.fileHandleForWriting.close()
             let data = output.fileHandleForReading.readDataToEndOfFile()
             task.waitUntilExit()
             if state.didTimeOut { throw FileOperationError.unsupported("SFTP 操作超过 180 秒，已停止。") }
             let result = String(decoding: data, as: UTF8.self)
             guard task.terminationStatus == 0 else {
-                if let authenticationFailure = authenticationFailure(for: host, output: result) {
+                // A command echo means authentication already succeeded. A
+                // later permission error concerns the path, not the password.
+                if !result.contains("sftp> "), let authenticationFailure = authenticationFailure(for: host, output: result) {
                     throw authenticationFailure
                 }
-                throw NSError(domain: "SwiftTerminal.SFTP", code: Int(task.terminationStatus), userInfo: [NSLocalizedDescriptionKey: result.isEmpty ? "SFTP 操作失败。请先在 SSH 终端确认主机指纹。" : result])
+                if result.localizedCaseInsensitiveContains("host key verification failed") {
+                    throw FileOperationError.unsupported("请先在 SSH 终端核对主机指纹，再进行文件操作。")
+                }
+                let message = cleanedOutput(result)
+                throw NSError(domain: "SwiftTerminal.SFTP", code: Int(task.terminationStatus), userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "SFTP 操作失败。" : message])
             }
             return result
             }.value
-            try Task.checkCancellation()
+            // A completed transfer may already have committed its destination.
+            if !transfer { try Task.checkCancellation() }
             return result
         } onCancel: {
             state.cancel()
@@ -606,12 +597,14 @@ enum WorkspaceFileService {
         smb: SMBFileContext? = nil,
         copyChunkHandler: (@Sendable () throws -> Void)? = nil,
         copyMetadataHandler: (@Sendable () throws -> Void)? = nil,
-        copyRemoveItem: (@Sendable (String) throws -> Void)? = nil
+        copyRemoveItem: (@Sendable (String) throws -> Void)? = nil,
+        transport: SFTPTransfer = SFTPTransfer()
     ) async throws -> [String] {
         var results: [String] = []
         for localPath in localPaths {
             if let host {
-                results.append(try await SFTPService.upload(host: host, localPath: localPath, directory: directory))
+                results.append(try await transfer(sourceHost: nil, path: localPath, destinationHost: host,
+                                                  directory: directory, transport: transport))
             } else {
                 let copyTask = Task.detached {
                     let lease = try smb?.lease(directory, writing: true)
@@ -645,8 +638,7 @@ enum WorkspaceFileService {
         copyRemoveItem: (@Sendable (String) throws -> Void)? = nil
     ) async throws -> String {
         if let host {
-            try await SFTPService.download(host: host, path: path, to: localPath)
-            return localPath
+            return try await SFTPTransfer().download(host: host, path: path, to: localPath)
         }
         let copyTask = Task.detached {
             let lease = try smb?.lease(path)

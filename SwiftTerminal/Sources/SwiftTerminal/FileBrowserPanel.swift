@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-struct RemoteFileEntry: Identifiable, Sendable {
+struct RemoteFileEntry: Identifiable, Equatable, Sendable {
     let name: String
     let isDirectory: Bool
     let id: String
@@ -75,6 +75,7 @@ enum SFTPPasswordPromptPolicy {
            case .authentication = fileOperationError {
             return true
         }
+        if (error as NSError).domain == "SwiftTerminal.SFTP" { return false }
         let message = error.localizedDescription
         return message.localizedCaseInsensitiveContains("permission denied")
             || message.localizedCaseInsensitiveContains("password")
@@ -84,6 +85,7 @@ enum SFTPPasswordPromptPolicy {
 
 struct FileBrowserPanel: View {
     let host: SSHHost?
+    let peer: FileBrowserPeer?
     let showHiddenFiles: Bool
     var onQuote: ((AIQuote) -> Void)?
     let smbProfile: SMBMountProfile?
@@ -106,6 +108,7 @@ struct FileBrowserPanel: View {
     @State private var path: String
     @State private var pathDraft: String
     @State private var entries: [RemoteFileEntry] = []
+    @State private var visibleEntries: [RemoteFileEntry] = []
     @State private var listingID = UUID()
     @State private var previewID = UUID()
     @State private var listingTask: Task<Void, Never>?
@@ -118,6 +121,12 @@ struct FileBrowserPanel: View {
     @State private var editor: EditorTarget?
     @State private var nameEntry: NameEntry?
     @State private var pendingDelete: RemoteFileEntry?
+    @State private var filter = ""
+    @State private var loaded = false
+    @State private var batch = FileTransferBatch()
+    @State private var refreshEvents = FileDirectoryRefresh()
+    @State private var lastListed: ContinuousClock.Instant?
+    @State private var checked = Set<String>()
     @State private var compactLayout = false
     @State private var sessionPassword: String?
     @State private var hasSubmittedSessionPassword = false
@@ -125,8 +134,9 @@ struct FileBrowserPanel: View {
     @State private var passwordDraft = ""
     @State private var passwordMessage: String?
 
-    init(host: SSHHost?, showHiddenFiles: Bool = false, smbProfile: SMBMountProfile? = nil, onQuote: ((AIQuote) -> Void)? = nil) {
+    init(host: SSHHost?, peer: FileBrowserPeer? = nil, showHiddenFiles: Bool = false, smbProfile: SMBMountProfile? = nil, onQuote: ((AIQuote) -> Void)? = nil) {
         self.host = host
+        self.peer = peer
         self.smbProfile = smbProfile
         self.showHiddenFiles = showHiddenFiles
         self.onQuote = onQuote
@@ -141,9 +151,19 @@ struct FileBrowserPanel: View {
     }
 
     private var targetName: String { smbProfile?.name ?? host?.displayName ?? "本机" }
-    private var visibleEntries: [RemoteFileEntry] {
-        entries.filter { FileVisibilityPolicy.isVisible(name: $0.name, showHiddenFiles: showHiddenFiles) }
+    private func updateVisibleEntries() {
+        let query = filter
+        let result = entries.filter {
+            FileVisibilityPolicy.isVisible(name: $0.name, showHiddenFiles: showHiddenFiles)
+                && (query.isEmpty || $0.name.localizedStandardContains(query))
+        }
+        if visibleEntries != result { visibleEntries = result }
+        if !checked.isEmpty { checked.formIntersection(result.lazy.map(\.id)) }
     }
+    private var destination: FileBrowserDestination? {
+        .ready(host: effectiveHost, path: path, draft: pathDraft, loaded: loaded, busy: busy)
+    }
+
     private var canEditSelected: Bool { onQuote != nil && selected != nil && !preview.isEmpty }
     private var needsSessionPassword: Bool {
         SFTPPasswordPromptPolicy.shouldPrompt(
@@ -175,9 +195,9 @@ struct FileBrowserPanel: View {
             // The preview column only fits next to the list when the panel is
             // wide enough; below that a compact single column is used so the
             // sidebar and AI panel never get squeezed out.
-            let isCompact = geometry.size.width < 560
+            let isCompact = peer != nil || geometry.size.width < 560
             VStack(alignment: .leading, spacing: 12) {
-                header
+                if peer == nil { header }
                 if let profile = smbProfile, smbContext == nil {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("此共享尚未挂载").font(.headline)
@@ -191,28 +211,44 @@ struct FileBrowserPanel: View {
                 if needsSessionPassword {
                     passwordPrompt
                 }
-                TextField("路径", text: $pathDraft)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 12))
-                    .onSubmit {
-                        navigate(to: pathDraft)
+                HStack(spacing: 7) {
+                    if peer != nil {
+                        Button { goUp() } label: { Image(systemName: "arrow.up") }.help("上一级")
+                        Button { navigate(to: host == nil ? FileManager.default.homeDirectoryForCurrentUser.path : "~") } label: {
+                            Image(systemName: "house")
+                        }.help("主目录")
                     }
+                    TextField("路径", text: $pathDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                        .onSubmit {
+                            do {
+                                let next = peer == nil ? pathDraft : try TransferDirectory.normalized(pathDraft, remote: host != nil)
+                                navigate(to: next)
+                            } catch { self.error = error.localizedDescription }
+                        }
+                    if peer != nil {
+                        Button { refresh() } label: {
+                            if listingTask != nil {
+                                ProgressView().controlSize(.mini)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                        }
+                        .help("刷新目录").disabled(busy || listingTask != nil)
+                    }
+                }.buttonStyle(.borderless)
                 if pathDraft != path {
                     Text("按回车打开输入的路径；下方仍是 \(path) 的内容。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                fileTools
                 if busy { ProgressView("正在处理…").controlSize(.small) }
                 if let error {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
                         .foregroundStyle(.orange)
-                        .textSelection(.enabled)
-                }
-                if let status {
-                    Label(status, systemImage: "info.circle")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
                 if isCompact {
@@ -226,17 +262,19 @@ struct FileBrowserPanel: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                if let status {
+                    Label(status, systemImage: "info.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(2).truncationMode(.middle).help(status).textSelection(.enabled)
+                }
+                if let peer { transferBar(peer) }
             }
-            .padding(16)
+            .padding(peer == nil ? 16 : 10)
             .frame(width: geometry.size.width, height: geometry.size.height, alignment: .topLeading)
             .onAppear { compactLayout = isCompact }
             .onChange(of: isCompact) { _, newValue in compactLayout = newValue }
-            .overlay {
-                if visibleEntries.isEmpty && !busy && error == nil && (smbProfile == nil || smbContext != nil) {
-                    ContentUnavailableView("目录为空", systemImage: "folder")
-                }
-            }
         }
+        .onChange(of: destination, initial: true) { _, value in peer?.report(value) }
         .onAppear {
             if needsSessionPassword {
                 showPasswordPrompt = true
@@ -245,19 +283,25 @@ struct FileBrowserPanel: View {
             }
         }
         .onDisappear {
-            if !path.isEmpty { UserDefaults.standard.set(path, forKey: "file-browser-path-" + fileTargetKey) }
+            if loaded && !path.isEmpty { UserDefaults.standard.set(path, forKey: "file-browser-path-" + fileTargetKey) }
+            refreshEvents.stop()
             listingTask?.cancel()
             previewTask?.cancel()
         }
         .onChange(of: smbContext) { old, new in
+            refreshEvents.stop()
             listingID = UUID(); previewID = UUID()
             listingTask?.cancel(); previewTask?.cancel(); entries = []; selected = nil; preview = ""; busy = false
+            listingTask = nil
+            loaded = false
+            updateVisibleEntries()
             if let new {
                 if !SMBPathPolicy.contains(path, in: new.root) { path = new.initialPath; pathDraft = path }
                 refresh()
             }
         }
         .onChange(of: showHiddenFiles) { _, value in
+            updateVisibleEntries()
             if let selected, !FileVisibilityPolicy.isVisible(name: selected.name, showHiddenFiles: value) {
                 self.selected = nil
                 preview = ""
@@ -265,10 +309,22 @@ struct FileBrowserPanel: View {
                 previewTask?.cancel()
             }
         }
-        .onReceive(NotificationCenter.default.publisher(for: .fileTransferFinished)) { _ in
-            guard !needsSessionPassword, !busy else { return }
-            refresh()
+        .onReceive(NotificationCenter.default.publisher(for: .fileTransferFinished)) { note in
+            guard let job = note.userInfo?["job"] as? FileTransferJob else { return }
+            if let message = batch.record(job) { status = message }
+            guard !needsSessionPassword,
+                  job.matchesDestination(hostID: host?.id, directory: path) else { return }
+            let hasMore = note.userInfo?["hasMore"] as? Bool ?? false
+            guard job.state == .completed || (!hasMore && refreshEvents.isScheduled) else { return }
+            refreshEvents.schedule(waitForBatch: hasMore) { refreshIfReady() }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard loaded, let lastListed, lastListed.duration(to: .now) >= .seconds(10) else { return }
+            refreshEvents.schedule { refreshIfReady() }
+        }
+        .onChange(of: busy) { _, _ in refreshIfReady() }
+        .onChange(of: entries) { _, _ in updateVisibleEntries() }
+        .onChange(of: pathDraft) { _, _ in refreshIfReady() }
         .sheet(isPresented: $showPasswordPrompt) {
             passwordSheet
         }
@@ -395,37 +451,130 @@ struct FileBrowserPanel: View {
         .frame(width: 430)
     }
 
-    private var fileList: some View {
-        List(visibleEntries) { entry in
-            HStack(spacing: 8) {
-                Button { activate(entry) } label: {
-                    Label(entry.name, systemImage: entry.isDirectory ? "folder" : "doc.text")
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .buttonStyle(.plain)
-                if let size = entry.size, !entry.isDirectory {
-                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Menu {
-                    if !entry.isDirectory { Button("编辑文本") { beginEdit(entry) } }
-                    Button("下载…") { download(entry) }
-                    Button("重命名…") { nameEntry = .rename(entry) }.disabled(!writeAllowed)
-                    Divider()
-                    Button("删除", role: .destructive) { pendingDelete = entry }.disabled(!writeAllowed)
-                } label: {
-                    Image(systemName: "ellipsis")
-                }
-                .menuStyle(.borderlessButton)
-                .frame(width: 24)
-                .disabled(busy)
+    private func send(_ ids: Set<String>, to peer: FileBrowserPeer) {
+        guard let target = peer.destination, destination != nil else { return }
+        let paths = visibleEntries.filter { ids.contains($0.id) }.map(\.id)
+        guard !paths.isEmpty else { return }
+        let ids = FileTransferCenter.shared.enqueueTransfer(
+            sourceHost: effectiveHost, paths: paths, destinationHost: target.host, directory: target.directory
+        )
+        checked.removeAll()
+        batch = FileTransferBatch(pending: ids)
+        status = "已加入队列 · \(ids.count) 项 → \(target.host?.displayName ?? "本机") \(target.directory)"
+    }
+
+    private func transferBar(_ peer: FileBrowserPeer) -> some View {
+        HStack(spacing: 6) {
+            Text(checked.isEmpty ? "\(visibleEntries.count) 项" : "已选 \(checked.count) 项")
+                .font(.caption).foregroundStyle(.secondary)
+            Spacer(minLength: 2)
+            if host != nil && peer.destination?.host != nil {
+                Image(systemName: "internaldrive").foregroundStyle(.secondary)
+                    .help("SSH 互传需要本机临时空间，完成后清理")
             }
-            .padding(.vertical, 2)
+            Button { send(checked, to: peer) } label: {
+                Label("传到\(peer.direction)", systemImage: peer.symbol)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(checked.isEmpty || destination == nil || peer.destination == nil)
+            .help(peer.hint)
+        }
+        .controlSize(.small)
+    }
+
+    private var fileTools: some View {
+        HStack(spacing: 8) {
+            TextField("筛选当前目录", text: $filter)
+                .textFieldStyle(.roundedBorder)
+                .onChange(of: filter) { _, _ in updateVisibleEntries() }
+            if peer != nil {
+                Button("全选") { checked = Set(visibleEntries.map(\.id)) }
+                    .disabled(visibleEntries.isEmpty || pathDraft != path)
+                Button { nameEntry = .newFolder } label: { Image(systemName: "folder.badge.plus") }
+                    .help("新建文件夹").disabled(destination == nil)
+                Menu {
+                    Button("从访达导入…") { upload() }.disabled(destination == nil)
+                    if canManuallyRequestPassword {
+                        Button("输入 SSH 密码…") { requestPasswordPrompt() }
+                    }
+                } label: { Image(systemName: "ellipsis.circle") }
+                .menuStyle(.borderlessButton).frame(width: 28)
+            }
+        }.controlSize(.small)
+    }
+
+    @ViewBuilder
+    private func actions(_ entry: RemoteFileEntry) -> some View {
+        if !entry.isDirectory { Button("编辑文本") { beginEdit(entry) } }
+        Button("下载…") { download(entry) }
+        Button("复制路径") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(entry.id, forType: .string)
+        }
+        Button("重命名…") { nameEntry = .rename(entry) }.disabled(!writeAllowed)
+        Divider()
+        Button("删除", role: .destructive) { pendingDelete = entry }.disabled(!writeAllowed)
+    }
+
+    @ViewBuilder
+    private func row(_ entry: RemoteFileEntry) -> some View {
+        HStack(spacing: 8) {
+            Label {
+                Text(entry.name).lineLimit(1).truncationMode(.middle)
+            } icon: {
+                Image(systemName: entry.isDirectory ? "folder.fill" : "doc")
+                    .foregroundStyle(entry.isDirectory ? Color.blue : Color.secondary)
+            }
+            Spacer(minLength: 0)
+            if let size = entry.size, !entry.isDirectory {
+                Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }.padding(.vertical, 3).contentShape(Rectangle()).help(entry.name)
+    }
+
+    private var fileList: some View {
+        Group {
+            if let peer {
+                List(visibleEntries, selection: $checked) { entry in
+                    row(entry).tag(entry.id)
+                }
+                .contextMenu(forSelectionType: String.self) { ids in
+                    if !ids.isEmpty {
+                        Button { send(ids, to: peer) } label: {
+                            Label("传输", systemImage: peer.symbol)
+                        }
+                        .disabled(destination == nil || peer.destination == nil)
+                        Text(peer.hint)
+                        Divider()
+                        if ids.count == 1, let entry = visibleEntries.first(where: { ids.contains($0.id) }) {
+                            Button("打开") { activate(entry) }
+                            actions(entry)
+                        }
+                    }
+                } primaryAction: { ids in
+                    if ids.count == 1, let entry = visibleEntries.first(where: { ids.contains($0.id) }) {
+                        activate(entry)
+                    }
+                }
+            } else {
+                List(visibleEntries) { entry in
+                    HStack {
+                        Button { activate(entry) } label: { row(entry) }.buttonStyle(.plain)
+                        Menu { actions(entry) } label: { Image(systemName: "ellipsis") }
+                            .menuStyle(.borderlessButton).frame(width: 24).disabled(busy)
+                    }
+                }
+            }
         }
         .listStyle(.inset)
-        .frame(minWidth: 190, idealWidth: 280, maxWidth: 420)
-        .disabled(pathDraft != path)
+        .overlay {
+            if visibleEntries.isEmpty && !busy && error == nil && !needsSessionPassword && (smbProfile == nil || smbContext != nil) {
+                ContentUnavailableView(filter.isEmpty ? "目录为空" : "没有匹配项", systemImage: filter.isEmpty ? "folder" : "magnifyingglass")
+            }
+        }
+        .frame(minWidth: 190, idealWidth: 280, maxWidth: peer == nil ? 420 : .infinity)
+        .disabled(pathDraft != path || (peer != nil && !loaded))
     }
 
     private var previewPane: some View {
@@ -515,22 +664,41 @@ struct FileBrowserPanel: View {
         status = "已引用到 AI 对话，发送前可以查看引用内容。"
     }
 
-    private func refresh() {
+    private func refreshIfReady() {
+        guard refreshEvents.pending, !busy, listingTask == nil, pathDraft == path,
+              !needsSessionPassword else { return }
+        refresh(background: true)
+    }
+
+    private func refresh(background: Bool = false) {
+        refreshEvents.consume()
+        let keepsListing = loaded && !needsSessionPassword && (background || !busy)
+        if !keepsListing { loaded = false }
+        listingTask?.cancel()
+        listingTask = nil
         guard !needsSessionPassword else {
-            listingTask?.cancel()
             entries = []
+            updateVisibleEntries()
             selected = nil
             preview = ""
             busy = false
             error = nil
             return
         }
-        if smbProfile != nil, smbContext == nil { entries = []; busy = false; return }
+        if smbProfile != nil, smbContext == nil {
+            entries = []
+            updateVisibleEntries()
+            loaded = false
+            busy = false
+            return
+        }
         let requestedPath = path
         let requestID = UUID()
         listingID = requestID
-        listingTask?.cancel()
-        busy = true
+        if !keepsListing { busy = true }
+        if host == nil && smbProfile == nil && !keepsListing {
+            refreshEvents.watch(requestedPath) { refreshIfReady() }
+        }
         error = nil
         listingTask = Task {
             do {
@@ -539,27 +707,37 @@ struct FileBrowserPanel: View {
                     result = try await SFTPService.list(host: effectiveHost, path: requestedPath)
                 } else {
                     let context = try accessContext()
-                    result = try await Task.detached {
+                    let reader = Task.detached {
                         let lease = try context?.lease(requestedPath)
                         defer { lease?.close() }
                         let result = try Self.localEntries(at: requestedPath)
                         try context?.validate(requestedPath)
                         return result
-                    }.value
+                    }
+                    result = try await withTaskCancellationHandler {
+                        try await reader.value
+                    } onCancel: { reader.cancel() }
                 }
                 guard !Task.isCancelled, listingID == requestID, path == requestedPath else { return }
-                entries = result
+                loaded = true
+                lastListed = .now
+                if entries != result { entries = result }
                 if let selected, !result.contains(where: { $0.name == selected.name }) {
                     self.selected = nil
                     preview = ""
                 }
             } catch {
                 guard !Task.isCancelled, listingID == requestID, path == requestedPath else { return }
+                loaded = false
                 handle(error)
-                entries = []
+                if !keepsListing {
+                    entries = []
+                    updateVisibleEntries()
+                }
             }
-            busy = false
+            if !keepsListing { busy = false }
             listingTask = nil
+            refreshIfReady()
         }
     }
 
@@ -567,9 +745,16 @@ struct FileBrowserPanel: View {
         if let context = smbContext, !SMBPathPolicy.contains(destination, in: context.root) {
             error = "路径不属于当前共享，请返回共享根目录。"; return
         }
+        checked.removeAll()
+        refreshEvents.stop()
+        loaded = false
+        filter = ""
+        batch = FileTransferBatch()
+        status = nil
         path = destination
         pathDraft = destination
         entries = []
+        visibleEntries = []
         selected = nil
         preview = ""
         previewID = UUID()
@@ -584,6 +769,7 @@ struct FileBrowserPanel: View {
             options: []
         )
         return try urls.map { url in
+            try Task.checkCancellation()
             let values = try url.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey])
             return RemoteFileEntry(
                 name: url.lastPathComponent,
@@ -722,7 +908,7 @@ struct FileBrowserPanel: View {
     private func upload() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = smbProfile == nil
         panel.allowsMultipleSelection = true
         panel.prompt = "上传"
         panel.message = host == nil ? "选择要复制到 \(path) 的文件" : "选择要上传到 \(targetName) 的文件"
@@ -739,7 +925,7 @@ struct FileBrowserPanel: View {
                 smb: try accessContext(),
                 targetName: targetName
             )
-            status = "已加入传输队列：\(count) 个文件 → \(directory)"
+            status = "已加入传输队列：\(count) 项 → \(directory)"
         } catch {
             handle(error)
         }

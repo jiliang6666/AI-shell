@@ -3,6 +3,69 @@ import XCTest
 @testable import SwiftTerminal
 
 final class SSHHostTests: XCTestCase {
+    func testFirstConnectionShowsFingerprintAndForwardsTerminalReply() throws {
+        let host = SSHHost(name: "new", address: "example.org", username: "fixture",
+                           password: "fixture-password", savePassword: true)
+        let plan = try SSHRemoteLaunch.plan(for: host, generation: UUID())
+        let credential = try XCTUnwrap(plan.runtimeCredentialFile)
+        defer { SSHHostStore.deleteRuntimePasswordFile(credential) }
+        var environment = [String: String]()
+        for entry in plan.environment {
+            let parts = entry.split(separator: "=", maxSplits: 1)
+            environment[String(parts[0])] = String(parts[1])
+        }
+        // script provides the controlling terminal used by the interactive helper.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+        let question = "Host key fingerprint: SHA256:fixture (yes/no/[fingerprint])? "
+        process.arguments = ["-q", "/dev/null", "/bin/sh", "-c",
+            #"reply=$("$SSH_ASKPASS" "$1") && echo "reply=$reply""#, "fixture", question]
+        process.environment = environment
+        let input = Pipe(), output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        try input.fileHandleForWriting.write(contentsOf: Data("no\n".utf8))
+        let deadline = Date().addingTimeInterval(5)
+        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        guard !process.isRunning else { return XCTFail("Host key confirmation stalled") }
+        let transcript = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertTrue(transcript.contains(question))
+        XCTAssertTrue(transcript.contains("reply=no"))
+        XCTAssertFalse(transcript.contains(host.password))
+    }
+
+    func testAskpassOnlyReturnsCredentialForPasswordPrompts() throws {
+        let host = SSHHost(name: "new", address: "example.org", username: "fixture",
+                           password: "fixture-password", savePassword: true)
+        let config = try SSHHostStore.runtimeAskpassConfiguration(for: host, generation: UUID())
+        defer { SSHHostStore.deleteRuntimePasswordFile(config.credentialFile) }
+        var environment = [String: String]()
+        for entry in config.environment {
+            let parts = entry.split(separator: "=", maxSplits: 1)
+            environment[String(parts[0])] = String(parts[1])
+        }
+        func response(_ prompt: String, kind: String? = nil) throws -> Data {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: try XCTUnwrap(environment["SSH_ASKPASS"]))
+            environment["SSH_ASKPASS_PROMPT"] = kind
+            process.environment = environment
+            process.arguments = [prompt]
+            let output = Pipe()
+            process.standardOutput = output
+            try process.run()
+            process.waitUntilExit()
+            return output.fileHandleForReading.readDataToEndOfFile()
+        }
+        XCTAssertTrue(try response("Are you sure you want to continue connecting (yes/no/[fingerprint])? ").isEmpty)
+        XCTAssertTrue(try response("Please type 'yes', 'no' or the fingerprint: ").isEmpty)
+        XCTAssertTrue(try response("Password:", kind: "confirm").isEmpty)
+        XCTAssertTrue(try response("Verification code: ").isEmpty)
+        XCTAssertEqual(try response("fixture@example.org's password: "), Data(host.password.utf8))
+        XCTAssertEqual(try response("(fixture@example.org) Password:"), Data(host.password.utf8))
+    }
+
     func testLegacyHostFileWithoutGroupStillDecodes() throws {
         let legacy = Data(#"""
         [{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"旧主机","address":"10.0.0.1","username":"root","port":2222,"authentication":"密码","password":"","privateKeyPath":"","savePassword":true}]

@@ -1022,6 +1022,7 @@ enum SSHRemoteLaunch {
             if host.savePassword, SSHHostStore.canUseAutomaticAskpass(for: host),
                let askpass = try? SSHHostStore.runtimeAskpassConfiguration(for: host, generation: generation) {
                 environment.append(contentsOf: askpass.environment)
+                environment.append("SWIFTTERMINAL_SSH_INTERACTIVE=1")
                 runtimeCredentialFile = askpass.credentialFile
             }
         } else if host.authentication == .privateKey {

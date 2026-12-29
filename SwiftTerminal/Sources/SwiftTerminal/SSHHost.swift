@@ -656,6 +656,19 @@ enum SSHHostStore {
         let script = """
         #!/bin/sh
         set -eu
+        # Forced askpass also receives first-contact host key questions.
+        # Keep stdout exclusively for the reply OpenSSH expects.
+        prompt="${1:-}"
+        case "${SSH_ASKPASS_PROMPT:-}:$prompt" in
+          confirm:*|:*yes/no*|:*"or the fingerprint:"*)
+            [ "${SWIFTTERMINAL_SSH_INTERACTIVE:-}" = 1 ] || exit 1
+            printf '%s' "$prompt" >/dev/tty
+            IFS= read -r reply </dev/tty || exit 1
+            printf '%s\\n' "$reply"
+            exit 0 ;;
+          :*[Pp]assword:|:*[Pp]assword:" ") ;;
+          *) exit 1 ;;
+        esac
         f="${SWIFTTERMINAL_SSH_PASSWORD_FILE:-}"
         case "$f" in
           \(quotedDir)/ssh-*.runtime.credential) ;;
